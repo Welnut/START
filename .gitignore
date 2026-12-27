@@ -1,0 +1,22 @@
+# This workspace also stores private runtime snapshots and historical builds.
+/*
+!/.gitignore
+!/README.md
+!/build.ps1
+!/outputs/
+/outputs/*
+!/outputs/Lumen/
+/outputs/Lumen/*
+!/outputs/Lumen/source/
+/outputs/Lumen/source/*
+!/outputs/Lumen/source/*.cs
+!/outputs/Lumen/source/Lumen.ico
+!/outputs/Lumen/source/build.ps1
+!/work/
+/work/*
+!/work/sheen/
+/work/sheen/*
+!/work/sheen/source/
+/work/sheen/source/*
+!/work/sheen/source/check.ps1
+!/work/sheen/source/VerifyIsolated.cs
