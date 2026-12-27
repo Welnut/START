@@ -216,7 +216,13 @@ function Update-ModIniNonDestructive {
         } else {
             $GlassType.GetMethod('BuildNotificationIniContent', [type[]]@([string], [long])).Invoke($null, @($seed, [long]$ts))
         }
-        Write-Utf16LeBom -Path $IniPath -Content $next
+        $tmp = "$IniPath." + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            Write-Utf16LeBom -Path $tmp -Content $next
+            [System.IO.File]::Move($tmp, $IniPath)
+        } finally {
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        }
         Write-Host "Created $IniPath"
         return
     }
@@ -232,6 +238,23 @@ function Update-ModIniNonDestructive {
         $GlassType.GetMethod('BuildTaskbarIniContent', [type[]]@([string], [bool], [bool], [long])).Invoke($null, @($original, $false, $false, [long]$ts))
     } else {
         $GlassType.GetMethod('BuildNotificationIniContent', [type[]]@([string], [long])).Invoke($null, @($original, [long]$ts))
+    }
+    if ($Version) {
+        # Change only the [Mod] section, in the same atomic write as the style updates.
+        $section = [regex]::Match($next, '(?ims)^\[Mod\][^\r\n]*(?:\r?\n|$).*?(?=^\[|\z)')
+        if (-not $section.Success) { throw "Missing [Mod] section in $IniPath" }
+        $body = $section.Value
+        foreach ($entry in @{LibraryFileName=$DllName; Version=$Version}.GetEnumerator()) {
+            $key = $entry.Key
+            $line = "$key=$($entry.Value)"
+            $pattern = "(?im)^[ \t]*$key[ \t]*=[^\r\n]*"
+            if ($body -match $pattern) {
+                $body = $body -replace $pattern, $line.Replace('$','$$')
+            } else {
+                $body = $body.TrimEnd() + "`r`n$line`r`n"
+            }
+        }
+        $next = $next.Remove($section.Index, $section.Length).Insert($section.Index, $body)
     }
     if ($next -ne $original) {
         $bak = "$IniPath.before-START.bak"
@@ -432,23 +455,34 @@ if (-not $isPortable) {
             $iniBytes = [System.IO.File]::ReadAllBytes($modIni)
             if ($iniBytes.Length -ge 2 -and $iniBytes[0] -eq 0xFF -and $iniBytes[1] -eq 0xFE) {
                 $iniText = [System.Text.Encoding]::Unicode.GetString($iniBytes, 2, $iniBytes.Length - 2)
-                if ($iniText -match '(?m)^LibraryFileName=(.+)$') { $existingDllName = $Matches[1].Trim() }
+                $modSection = [regex]::Match($iniText, '(?ims)^\[Mod\][^\r\n]*(?:\r?\n|$).*?(?=^\[|\z)').Value
+                if ($modSection -match '(?m)^[ \t]*LibraryFileName[ \t]*=(.+)$') { $existingDllName = $Matches[1].Trim() }
                 if ($iniText -match '(?m)^theme=(.+)$' -and $Matches[1].Trim().Length -gt 0) { $hasForeignTheme = $true }
                 if ($iniText -match '(?m)^controlStyles\[0\]\.target=(.+)$') {
                     $t = $Matches[1].Trim()
                     if ($mod.IsTaskbar -and $t -notlike '*Taskbar.TaskbarFrame*') { $hasForeignRule = $true }
                     if (-not $mod.IsTaskbar -and $t -notlike '*NotificationCenterGrid*') { $hasForeignRule = $true }
                 }
+            } else {
+                Write-Warning "Skipping non-UTF-16LE Windhawk config: $modIni"
+                continue
             }
         }
 
-        $dllReady = $existingDllName -and (Test-Path -LiteralPath (Join-Path $mods64Dir $existingDllName))
+        $dllReady = $existingDllName -and (Test-Path -LiteralPath (Join-Path $mods64Dir $existingDllName) -PathType Leaf) -and
+            (Get-Item -LiteralPath (Join-Path $mods64Dir $existingDllName)).Length -gt 0
+        $buildRecord = "$modSrcDst.START-build"
         $needsPatchCompile = $false
         if ($mod.IsTaskbar -and -not $hasForeignTheme -and -not $hasForeignRule) {
             if (-not (Test-Path -LiteralPath $modSrcDst)) {
                 $needsPatchCompile = $true
             } elseif (-not (Select-String -LiteralPath $modSrcDst -SimpleMatch 'isPrimaryMonitor' -Quiet)) {
                 $needsPatchCompile = $true
+            } elseif ($dllReady -and $modSrcInput -and (Test-Path -LiteralPath $modSrcInput) -and
+                (Get-FileHash -LiteralPath $modSrcDst).Hash -eq (Get-FileHash -LiteralPath $modSrcInput).Hash) {
+                # Earlier installers could leave bundled source beside an unrelated DLL.
+                $expected = (Get-FileHash -LiteralPath $modSrcDst).Hash + ':' + (Get-FileHash -LiteralPath (Join-Path $mods64Dir $existingDllName)).Hash
+                $needsPatchCompile = -not (Test-Path -LiteralPath $buildRecord) -or [IO.File]::ReadAllText($buildRecord) -ne $expected
             }
         }
 
@@ -479,13 +513,12 @@ if (-not $isPortable) {
             $srcBak = "$modSrcDst.before-START.bak"
             if (-not (Test-Path -LiteralPath $srcBak)) { Copy-Item -LiteralPath $modSrcDst -Destination $srcBak -Force }
         }
-        Copy-Item -LiteralPath $modSrcInput -Destination $modSrcDst -Force
-
-        $meta = Get-ModMetadata -SrcPath $modSrcDst
+        $modSrcInput = (Resolve-Path -LiteralPath $modSrcInput).ProviderPath
+        $meta = Get-ModMetadata -SrcPath $modSrcInput
         $ver = $meta.Version
         $dllName = "${modId}_${ver}_716325.dll"
         $dllOut = Join-Path $mods64Dir $dllName
-        if (Test-Path -LiteralPath $dllOut) {
+        while ($dllName -eq $existingDllName -or (Test-Path -LiteralPath $dllOut)) {
             $rand = Get-Random -Minimum 100000 -Maximum 999999
             $dllName = "${modId}_${ver}_${rand}.dll"
             $dllOut = Join-Path $mods64Dir $dllName
@@ -501,7 +534,7 @@ if (-not $isPortable) {
             "-DWH_MOD_ID=L\`"$modId\`"",
             "-DWH_MOD_VERSION=L\`"$ver\`"",
             "`"$engineLib`"",
-            "`"$modSrcDst`"",
+            "`"$modSrcInput`"",
             '-include', 'windhawk_api.h',
             '-target', 'x86_64-w64-mingw32',
             '-Wl,--export-all-symbols',
@@ -523,7 +556,8 @@ if (-not $isPortable) {
         $proc.WaitForExit()
         $stdout = $stdoutTask.Result
         $stderr = $stderrTask.Result
-        if ($proc.ExitCode -ne 0) {
+        if ($proc.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $dllOut -PathType Leaf) -or (Get-Item -LiteralPath $dllOut).Length -eq 0) {
+            if (Test-Path -LiteralPath $dllOut -PathType Leaf) { Remove-Item -LiteralPath $dllOut -Force }
             $errLog = Join-Path ([System.IO.Path]::GetTempPath()) 'START-windhawk-setup.log'
             $msg = "Failed compiling $modId (exit $($proc.ExitCode)):`r`n$stderr`r`n$stdout"
             [System.IO.File]::WriteAllText($errLog, $msg, [System.Text.Encoding]::UTF8)
@@ -531,17 +565,22 @@ if (-not $isPortable) {
         }
         Write-Host "Compiled $dllName"
 
-        if ($dllReady -and $needsPatchCompile) {
-            # Update existing mod INI to point to the newly compiled multi-monitor DLL while keeping user settings
-            $origBytes = [System.IO.File]::ReadAllBytes($modIni)
-            $origText = [System.Text.Encoding]::Unicode.GetString($origBytes, 2, $origBytes.Length - 2)
-            $patchedText = $origText -replace '(?m)^LibraryFileName=.*$', "LibraryFileName=$dllName"
-            $bak = "$modIni.before-START.bak"
-            if (-not (Test-Path -LiteralPath $bak)) { Copy-Item -LiteralPath $modIni -Destination $bak -Force }
-            Write-Utf16LeBom -Path $modIni -Content $patchedText
+        $stagedSource = "$modSrcDst." + [guid]::NewGuid().ToString('N') + '.tmp'
+        try {
+            Copy-Item -LiteralPath $modSrcInput -Destination $stagedSource
+            Update-ModIniNonDestructive -IniPath $modIni -DllName $dllName -IncludeList $mod.Include -Version $ver -IsTaskbar $mod.IsTaskbar -GlassType $glassType
+            if (Test-Path -LiteralPath $modSrcDst) {
+                [IO.File]::Replace($stagedSource, $modSrcDst, [System.Management.Automation.Language.NullString]::Value)
+            } else {
+                [IO.File]::Move($stagedSource, $modSrcDst)
+            }
+            if ($mod.IsTaskbar) {
+                $fingerprint = (Get-FileHash -LiteralPath $modSrcDst).Hash + ':' + (Get-FileHash -LiteralPath $dllOut).Hash
+                Write-Utf8NoBom -Path $buildRecord -Content $fingerprint
+            }
+        } finally {
+            if (Test-Path -LiteralPath $stagedSource) { Remove-Item -LiteralPath $stagedSource -Force }
         }
-
-        Update-ModIniNonDestructive -IniPath $modIni -DllName $dllName -IncludeList $mod.Include -Version $ver -IsTaskbar $mod.IsTaskbar -GlassType $glassType
     }
 
     # Ensure Engine\settings.ini includes required host processes

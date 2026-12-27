@@ -21,8 +21,8 @@ using Brush=System.Windows.Media.Brush;
 [assembly: System.Reflection.AssemblyTitle("START")]
 [assembly: System.Reflection.AssemblyProduct("START")]
 [assembly: System.Reflection.AssemblyDescription("START")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
 
 public class Tile {
  public string Group,Name,Target,Icon,ImportedId;
@@ -387,12 +387,14 @@ class Lumen : Window {
  XElement CaptureLayout(){
    var doc=new XElement("pins",pins.Select(p=>new XElement("i",new XAttribute("g",p.Group),new XAttribute("n",p.Name),new XAttribute("t",p.Target),new XAttribute("i",p.Icon),string.IsNullOrEmpty(p.ImportedId)?null:new XAttribute("importedId",p.ImportedId),new XAttribute("w",p.Wide?"1":"0"),IsPic(p.Group)?new[]{new XAttribute("focusX",p.X),new XAttribute("focusY",p.Y),new XAttribute("zoom",p.Zoom)}:null)));
    for(int i=0;i<3;i++)foreach(var n in lanes[i])doc.Add(new XElement("group",new XAttribute("name",n),new XAttribute("title",titles[n]),new XAttribute("lane",i),new XAttribute("cols",spans[n]),new XAttribute(IsPic(n)?"pixels":"rows",heights[n])));
+   if(savedLayout!=null)doc.Add(savedLayout.Attributes().Where(a=>a.Name=="nativeSync"||a.Name=="cloudSync"));
    return doc;
  }
 
- bool Persist(){
+ bool Persist(string syncKey=null,string transaction=null){
   try{
    var doc=CaptureLayout();
+   if(syncKey!=null)doc.SetAttributeValue(syncKey,transaction);
    doc.Save(file+".tmp");
    if(File.Exists(file))File.Replace(file+".tmp",file,file+".bak");
    else File.Move(file+".tmp",file);
@@ -1987,12 +1989,28 @@ class Lumen : Window {
  }
 
  internal bool ApplyCloudSyncDelta(List<string> currentIds,string syncRoot,bool validEmpty=false){
-  bool hadSnapshot;
+  bool changed;
+  TrySyncPins(currentIds,syncRoot,validEmpty,false,out changed);
+  return changed;
+ }
+
+ // Retry the snapshot first so a saved delta cannot re-import a subsequently unpinned tile.
+ bool TrySyncPins(List<string> currentIds,string syncRoot,bool validEmpty,bool seedFirst,out bool changed){
+  changed=false;
   if(currentIds==null||(!validEmpty&&currentIds.Count==0))return false;
-  var original=pins.ToList();
+  string syncKey=seedFirst?"nativeSync":"cloudSync";
+  Guid pending;
+  if(savedLayout!=null && Guid.TryParseExact((string)savedLayout.Attribute(syncKey),"N",out pending)){
+   if(!LumenCloudSync.CommitStagedSnapshot(syncRoot,pending))return false;
+   savedLayout.SetAttributeValue(syncKey,null);
+  }
+  bool hadSnapshot;
   var syncedSet=LumenCloudSync.LoadSyncedSnapshot(syncRoot,out hadSnapshot);
+  if(syncedSet==null)return false;
+  if(!hadSnapshot&&seedFirst)return LumenCloudSync.SaveSyncedSnapshot(syncRoot,currentIds);
+  if(hadSnapshot&&syncedSet.SetEquals(currentIds))return true;
+  var original=pins.ToList();
   var currentSet=new HashSet<string>(currentIds,StringComparer.OrdinalIgnoreCase);
-  bool changed=false;
   string lastAddedName=null;
 
   for(int i=0;i<currentIds.Count;i++){
@@ -2017,12 +2035,21 @@ class Lumen : Window {
   }
 
   if(changed){
-   if(!Persist()){pins.Clear();pins.AddRange(original);lastCloudHash=null;return false;}
+   // Only the layout that committed this delta can promote its staged baseline.
+   Guid transaction=Guid.NewGuid();
+   string token=transaction.ToString("N");
+   if(!LumenCloudSync.SaveSyncedSnapshot(syncRoot,currentIds,transaction)||!Persist(syncKey,token)){
+    pins.Clear();pins.AddRange(original);changed=false;
+    try{File.Delete(Path.Combine(syncRoot,token+".pending"));}catch(IOException){}catch(UnauthorizedAccessException){}
+    return false;
+   }
+   bool committed=LumenCloudSync.CommitStagedSnapshot(syncRoot,transaction);
+   if(committed)savedLayout.SetAttributeValue(syncKey,null);
    Draw();if(query.Text.Length>0||(opened==""&&!byName))Filter();
    if(lastAddedName!=null)Notify("已同步固定："+lastAddedName);
+   return committed;
   }
-  LumenCloudSync.SaveSyncedSnapshot(syncRoot,currentIds);
-  return changed;
+  return LumenCloudSync.SaveSyncedSnapshot(syncRoot,currentIds);
  }
 
  string nativeStamp;
@@ -2044,13 +2071,12 @@ class Lumen : Window {
     if(stamp!=File.GetLastWriteTimeUtc(file).Ticks.ToString())return;
     try{
      var folder=Directory.CreateDirectory(Path.Combine(root,"native")).FullName;
-     bool existed;
-     LumenCloudSync.LoadSyncedSnapshot(folder,out existed);
-     if(!existed)LumenCloudSync.SaveSyncedSnapshot(folder,ids);
-     else ApplyCloudSyncDelta(ids,folder,true);
-     var saved=LumenCloudSync.LoadSyncedSnapshot(folder,out existed);
-     if(existed&&saved.SetEquals(ids))nativeStamp=stamp;
-     else retryNative=DateTime.UtcNow.AddMinutes(1);
+     bool changed;
+     if(TrySyncPins(ids,folder,true,true,out changed))nativeStamp=stamp;
+     else{
+      nativeStamp=null;
+      retryNative=DateTime.UtcNow.AddMinutes(1);
+     }
     }catch{retryNative=DateTime.UtcNow.AddMinutes(1);}
    }));
   });
@@ -2088,9 +2114,9 @@ class Lumen : Window {
   if(raw==null||raw.Length==0)return;
   string hash=LumenCloudSync.ComputeHash(raw);
   if(!force&&hash==lastCloudHash)return;
-  lastCloudHash=hash;
   var ids=LumenCloudSync.ParseTileIds(raw);
-  if(ids.Count>0)ApplyCloudSyncDelta(ids,root);
+  bool changed;
+  lastCloudHash=TrySyncPins(ids,root,false,false,out changed)?hash:null;
  }
 
  bool heldMenu,liveGlint;
@@ -2642,6 +2668,7 @@ class Lumen : Window {
 
  internal Lumen(){
   settings=LumenSettings.Load(root);GlassInk.Apply(settings);
+  settings.SaveFailed=delegate{if(!exiting)Notify("设置未保存");};
   Read();ReadCatalog();
   Title="START";
   var appIcon=LiquidTheme.LoadExeIcon();
@@ -2844,6 +2871,7 @@ class Lumen : Window {
 
   ApplyAppearance();
   Draw();Filter();
+  if(settings.ReadOnly)Notify("设置读取失败，本次仅读");
   Loaded+=(s,e)=>{if(!SuppressShellHooks)query.Focus();VisibleIcons();};
  }
 }

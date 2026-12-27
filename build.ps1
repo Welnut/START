@@ -22,7 +22,39 @@ try {
             }
         }
     }
-    Copy-Item "$stage\START.exe" $output -Force
+    # Keep an existing portable build in sync without copying any user data.
+    $portable = Join-Path $PSScriptRoot 'outputs\Lumen\START.exe'
+    $primary = Join-Path $output 'START.exe'
+    $rollback = "$primary.$([guid]::NewGuid().ToString('N')).bak"
+    $targets = @($primary)
+    if (Test-Path -LiteralPath $portable -PathType Leaf) { $targets += $portable }
+    foreach ($target in $targets) {
+        $pending = "$target.$([guid]::NewGuid().ToString('N')).tmp"
+        try {
+            Copy-Item -LiteralPath "$stage\START.exe" -Destination $pending
+            if ([IO.File]::Exists($target)) {
+                if ($target -eq $primary) {
+                    [IO.File]::Replace($pending, $target, $rollback)
+                } else {
+                    [IO.File]::Replace($pending, $target, [System.Management.Automation.Language.NullString]::Value)
+                }
+            } else {
+                [IO.File]::Move($pending, $target)
+            }
+        } catch {
+            if ($target -eq $portable) {
+                if ([IO.File]::Exists($rollback)) {
+                    [IO.File]::Replace($rollback, $primary, [System.Management.Automation.Language.NullString]::Value)
+                } else {
+                    [IO.File]::Delete($primary)
+                }
+            }
+            throw
+        } finally {
+            if ([IO.File]::Exists($pending)) { [IO.File]::Delete($pending) }
+        }
+    }
+    if ([IO.File]::Exists($rollback)) { [IO.File]::Delete($rollback) }
 } finally {
     Pop-Location
     $resolved = (Resolve-Path -LiteralPath $stage).ProviderPath

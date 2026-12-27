@@ -2,7 +2,7 @@ Unicode True
 SetCompressor /SOLID lzma
 
 !define APP_NAME "START"
-!define APP_VERSION "1.0.2"
+!define APP_VERSION "1.0.3"
 !define APP_PUBLISHER "Welnut"
 !define APP_URL "https://github.com/Welnut/START"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\START"
@@ -41,7 +41,7 @@ ShowUnInstDetails show
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-VIProductVersion "1.0.2.0"
+VIProductVersion "1.0.3.0"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductName" "START"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "START Windows 11 开始菜单安装程序"

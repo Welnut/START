@@ -116,27 +116,45 @@ public static class LumenCloudSync
     public static HashSet<string> LoadSyncedSnapshot(string root, out bool hadSnapshot)
     {
         string path = Path.Combine(root, "cloudsync.txt");
-        hadSnapshot = File.Exists(path);
+        hadSnapshot = false;
         var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (!hadSnapshot) return set;
         try
         {
-            foreach (string line in File.ReadAllLines(path, Encoding.UTF8))
+            foreach (string line in File.ReadAllLines(path, new UTF8Encoding(false, true)))
             {
                 string trimmed = line.Trim();
                 if (trimmed.Length > 0) set.Add(trimmed);
             }
+            hadSnapshot = true;
         }
-        catch { }
+        catch (FileNotFoundException) { return set; }
+        catch (IOException) { return null; }
+        catch (UnauthorizedAccessException) { return null; }
+        catch (DecoderFallbackException) { return null; }
         return set;
     }
 
-    public static void SaveSyncedSnapshot(string root, IEnumerable<string> ids)
+    internal static bool CommitStagedSnapshot(string root, Guid transaction)
     {
+        string staged = Path.Combine(root, transaction.ToString("N") + ".pending");
+        string path = Path.Combine(root, "cloudsync.txt");
         try
         {
-            string path = Path.Combine(root, "cloudsync.txt");
-            string tmp = path + ".tmp";
+            if (File.Exists(path)) File.Replace(staged, path, null);
+            else File.Move(staged, path);
+            return true;
+        }
+        catch (FileNotFoundException) { return !File.Exists(staged); }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+    }
+
+    public static bool SaveSyncedSnapshot(string root, IEnumerable<string> ids, Guid? transaction = null)
+    {
+        string path = Path.Combine(root, transaction.HasValue ? transaction.Value.ToString("N") + ".pending" : "cloudsync.txt");
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
             var lines = new List<string>();
             var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (string id in ids)
@@ -148,7 +166,15 @@ public static class LumenCloudSync
             File.WriteAllLines(tmp, lines.ToArray(), Encoding.UTF8);
             if (File.Exists(path)) File.Replace(tmp, path, null);
             else File.Move(tmp, path);
+            return true;
         }
-        catch { }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        finally
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 }

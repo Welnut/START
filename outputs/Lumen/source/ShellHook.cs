@@ -517,23 +517,11 @@ public class LumenShellIntegration : IDisposable
     private readonly Action<System.Windows.Point> _onTaskbarRightClick;
     private readonly uint _currentPid;
 
-    // Keep delegates alive on instance fields so GC never collects them
-    private readonly HookProc _kbdProc;
-    private readonly HookProc _mouseProc;
-
-    private IntPtr _kbdHook = IntPtr.Zero;
-    private IntPtr _mouseHook = IntPtr.Zero;
-    private IntPtr _hwnd = IntPtr.Zero;
+    private volatile IntPtr _hwnd;
     private HwndSource _hwndSource;
     private bool _hotkeyRegistered;
     private string _hotkeyLabel = "未注册";
-    private bool _winDown;
-    private bool _winCombo;
-    private bool _ctrlEscSwallowed;
-    private bool _swallowStartUp;
-    private bool _swallowTaskbarRUp;
-    private int _bypassUntil;
-    private bool _disposed;
+    private volatile bool _disposed;
     private readonly uint _wmTaskbarCreated;
 
     private volatile RECT[] _taskbarOccupied = new RECT[0];
@@ -543,8 +531,8 @@ public class LumenShellIntegration : IDisposable
     private NotifyIcon _trayIcon;
     private Icon _ownedIcon;
 
-    public bool IsKeyboardHookActive { get { return _kbdHook != IntPtr.Zero; } }
-    public bool IsMouseHookActive { get { return _mouseHook != IntPtr.Zero; } }
+    public bool IsKeyboardHookActive { get { var worker = _worker; return worker != null && worker.KeyboardActive; } }
+    public bool IsMouseHookActive { get { var worker = _worker; return worker != null && worker.MouseActive; } }
     public bool IsHotkeyRegistered { get { return _hotkeyRegistered; } }
     public string RegisteredHotkeyLabel { get { return _hotkeyRegistered ? _hotkeyLabel : "未注册"; } }
     public bool IsTrayVisible { get { return _trayIcon != null && _trayIcon.Visible; } }
@@ -574,8 +562,6 @@ public class LumenShellIntegration : IDisposable
         _onTaskbarRightClick = onTaskbarRightClick;
         _currentPid = (uint)Process.GetCurrentProcess().Id;
 
-        _kbdProc = KeyboardHookCallback;
-        _mouseProc = MouseHookCallback;
         _wmTaskbarCreated = RegisterWindowMessage("TaskbarCreated");
 
         EnsureTrayIcon();
@@ -738,6 +724,7 @@ public class LumenShellIntegration : IDisposable
         }
         else if (_wmTaskbarCreated != 0 && (uint)msg == _wmTaskbarCreated)
         {
+            _taskbarOccupied = new RECT[0];
             ThreadPool.QueueUserWorkItem(delegate
             {
                 Thread.Sleep(450);
@@ -752,42 +739,7 @@ public class LumenShellIntegration : IDisposable
         if (_disposed) return;
         if (hwnd != IntPtr.Zero) _hwnd = hwnd;
 
-        // Keyboard hook
-        if (_settings.InterceptWinKey && _kbdHook == IntPtr.Zero)
-        {
-            using (var proc = Process.GetCurrentProcess())
-            using (var mod = proc.MainModule)
-            {
-                _kbdHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbdProc, GetModuleHandle(mod.ModuleName), 0);
-            }
-        }
-        else if (!_settings.InterceptWinKey && _kbdHook != IntPtr.Zero)
-        {
-            UnhookWindowsHookEx(_kbdHook);
-            _kbdHook = IntPtr.Zero;
-            _winDown = false;
-            _winCombo = false;
-        }
-
-        // Mouse hook (needed for Start button click, outside-click dismiss, or taskbar context menu)
-        bool needMouse = _settings.InterceptStartButton || _settings.HideOnDeactivate || _settings.HookTaskbarContextMenu;
-        if (needMouse && _mouseHook == IntPtr.Zero)
-        {
-            using (var proc = Process.GetCurrentProcess())
-            using (var mod = proc.MainModule)
-            {
-                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, GetModuleHandle(mod.ModuleName), 0);
-            }
-        }
-        else if (!needMouse && _mouseHook != IntPtr.Zero)
-        {
-            UnhookWindowsHookEx(_mouseHook);
-            _mouseHook = IntPtr.Zero;
-            _swallowStartUp = false;
-            _swallowTaskbarRUp = false;
-        }
-
-        // Background UIA cache timer for taskbar empty-space hit testing
+        ConfigureInput();
         if (_settings.HookTaskbarContextMenu)
         {
             if (_taskbarCacheTimer == null)
@@ -835,156 +787,442 @@ public class LumenShellIntegration : IDisposable
         }
     }
 
-    private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+    // One message pump owns both hooks and their paired down/up state.
+    private sealed class InputOptions
     {
-        if (nCode >= 0 && _settings.InterceptWinKey)
+        public readonly bool Win, Start, Context, Hide, Resident;
+        public InputOptions(LumenSettings s)
         {
-            int msg = wParam.ToInt32();
-            bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
-            bool isUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
+            Win = s.InterceptWinKey;
+            Start = s.InterceptStartButton;
+            Context = s.HookTaskbarContextMenu;
+            Hide = s.HideOnDeactivate;
+            Resident = s.ResidentInTray;
+        }
+        public bool Mouse { get { return Start || Context || Hide; } }
+    }
 
-            if (isDown || isUp)
+    private volatile InputOptions _requested;
+    private volatile InputWorker _worker;
+    private InputWorker _retiring;
+    private readonly object _workerGate = new object();
+    private System.Threading.Timer _watchdog;
+    private string _inputLog;
+
+    private void ConfigureInput()
+    {
+        _requested = new InputOptions(_settings);
+        if (_worker != null) { RequestInputUpdate("settings"); return; }
+        _inputLog = Path.Combine(Lumen.ResolveDataRoot(Environment.GetCommandLineArgs()), "input.log");
+        StartWorker();
+        _watchdog = new System.Threading.Timer(CheckWorker, null, 30000, 30000);
+        try
+        {
+            SystemEvents.PowerModeChanged += PowerChanged;
+            SystemEvents.SessionSwitch += SessionChanged;
+        }
+        catch (InvalidOperationException) { InputLog("session notifications unavailable"); }
+        catch (ExternalException) { InputLog("session notifications unavailable"); }
+    }
+
+    private void PowerChanged(object sender, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == PowerModes.Resume) RequestInputUpdate("resume");
+    }
+
+    private void SessionChanged(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionUnlock ||
+            e.Reason == SessionSwitchReason.ConsoleConnect ||
+            e.Reason == SessionSwitchReason.RemoteConnect) RequestInputUpdate("unlock/connect");
+    }
+
+    private void InputLog(string message)
+    {
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
             {
-                var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
-                bool isInjected = (info.flags & LLKHF_INJECTED) != 0 || info.dwExtraInfo == MaskTag;
-                int now = Environment.TickCount;
-                bool bypassed = (_bypassUntil != 0 && unchecked(_bypassUntil - now) > 0);
+                var file = new FileInfo(_inputLog);
+                if (file.Exists && file.Length > 65536) File.Delete(_inputLog);
+                File.AppendAllText(_inputLog, DateTime.Now.ToString("s") + " " + message + Environment.NewLine);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        });
+    }
 
-                if (!isInjected && !bypassed)
+    private void RequestInputUpdate(string reason)
+    {
+        var worker = _worker;
+        if (worker != null) worker.Request(reason);
+    }
+
+    private void StartWorker()
+    {
+        var worker = new InputWorker(this);
+        _worker = worker;
+        worker.Start();
+    }
+
+    // Independent of both dispatchers. Only one unanswered probe and one
+    // retiring worker are allowed, even if a native call never returns.
+    private void CheckWorker(object state)
+    {
+        lock (_workerGate)
+        {
+            if (_disposed) return;
+            if (_retiring != null && !_retiring.Alive) _retiring = null;
+            var stale = _worker;
+            if (stale.Probe()) return;
+            if (_retiring != null && stale.Alive) return;
+            StartWorker();
+            if (stale.Alive)
+            {
+                _retiring = stale;
+                stale.Stop();
+            }
+            InputLog("input dispatcher unresponsive or stopped, restarting");
+        }
+    }
+
+    private sealed class InputWorker
+    {
+        // Keep delegates alive on instance fields so GC never collects them
+        private readonly HookProc _kbdProc;
+        private readonly HookProc _mouseProc;
+
+        private volatile IntPtr _kbdHook;
+        private volatile IntPtr _mouseHook;
+        private bool _winDown;
+        private bool _winCombo;
+        private bool _ctrlEscSwallowed;
+        private bool _swallowStartUp;
+        private bool _swallowTaskbarRUp;
+
+        private readonly LumenShellIntegration _owner;
+        private readonly Thread _thread;
+        private volatile Dispatcher _inputPump;
+        private InputOptions _input;
+        private int _lastKeyboard, _lastMouse;
+        private long _probeStarted;
+        private bool Active { get { return !_owner._disposed && _owner._worker == this; } }
+        public bool KeyboardActive { get { return Active && _kbdHook != IntPtr.Zero; } }
+        public bool MouseActive { get { return Active && _mouseHook != IntPtr.Zero; } }
+        public bool Alive { get { return _thread.IsAlive; } }
+
+        public InputWorker(LumenShellIntegration owner)
+        {
+            _owner = owner;
+            _kbdProc = SafeKeyboardHook;
+            _mouseProc = SafeMouseHook;
+            _thread = new Thread(InputLoop) { IsBackground = true, Name = "START.Input" };
+            _thread.SetApartmentState(ApartmentState.STA);
+        }
+
+        public void Start() { _thread.Start(); }
+        public void Join() { _thread.Join(1000); }
+
+        public void Stop()
+        {
+            var pump = _inputPump;
+            if (pump != null && !pump.HasShutdownStarted)
+                pump.BeginInvokeShutdown(DispatcherPriority.Send);
+        }
+
+        public bool Probe()
+        {
+            if (!Alive) return false;
+            long now = Stopwatch.GetTimestamp();
+            long started = Interlocked.CompareExchange(ref _probeStarted, now, 0);
+            if (started != 0) return now - started < 45L * Stopwatch.Frequency;
+            Request("check");
+            return true;
+        }
+
+        public void Request(string reason)
+        {
+            var pump = _inputPump;
+            if (Active && pump != null && !pump.HasShutdownStarted)
+                pump.BeginInvoke(new Action(delegate
                 {
-                    if (info.vkCode == VK_ESCAPE)
+                    UpdateInput(reason);
+                    if (reason == "check") Interlocked.Exchange(ref _probeStarted, 0);
+                }));
+        }
+
+        private void InputLoop()
+        {
+            _inputPump = Dispatcher.CurrentDispatcher;
+            try
+            {
+                if (!Active) return;
+                UpdateInput("start");
+                if (Active) Dispatcher.Run();
+            }
+            catch (Exception ex)
+            {
+                _owner.InputLog("input dispatcher failed " + ex.GetType().Name);
+            }
+            finally
+            {
+                RemoveInput(true);
+                RemoveInput(false);
+            }
+        }
+
+        private void RemoveInput(bool keyboard)
+        {
+            IntPtr hook = keyboard ? _kbdHook : _mouseHook;
+            if (hook != IntPtr.Zero && !UnhookWindowsHookEx(hook))
+            {
+                int error = Marshal.GetLastWin32Error();
+                if (error != 1404 && error != 6) { _owner.InputLog("unhook error " + error); return; }
+                _owner.InputLog((keyboard ? "keyboard" : "mouse") + " handle expired");
+            }
+            if (keyboard)
+            {
+                _kbdHook = IntPtr.Zero;
+                if (!Active || _input == null || !_input.Win)
+                    _winDown = _winCombo = _ctrlEscSwallowed = false;
+            }
+            else
+            {
+                _mouseHook = IntPtr.Zero;
+                if (!Active || _input == null || !_input.Mouse)
+                    _swallowStartUp = _swallowTaskbarRUp = false;
+            }
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct LastInputInfo { public uint Size, Time; }
+
+        [DllImport("user32.dll")]
+        private static extern bool GetLastInputInfo(ref LastInputInfo info);
+
+        private void UpdateInput(string reason)
+        {
+            if (!Active) return;
+            _input = _owner._requested;
+            int now = Environment.TickCount;
+            bool force = reason != "settings" && reason != "check";
+            // Session idle time prevents renewing healthy hooks while the PC is idle.
+            var info = new LastInputInfo { Size = 8 };
+            bool recent = reason == "check" && GetLastInputInfo(ref info)
+                && unchecked((uint)now - info.Time) < 30000u;
+            bool quietKeys = recent && unchecked((uint)(now - _lastKeyboard)) >= 60000u;
+            bool quietMouse = recent && unchecked((uint)(now - _lastMouse)) >= 60000u;
+            if (force || quietKeys)
+            {
+                if (_ctrlEscSwallowed && (GetAsyncKeyState(VK_ESCAPE) & 0x8000) == 0)
+                    _ctrlEscSwallowed = false;
+                if (_winDown && ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) == 0)
+                    _winDown = _winCombo = false;
+            }
+            if (force || quietMouse)
+            {
+                if (_swallowStartUp && (GetAsyncKeyState(1) & 0x8000) == 0) _swallowStartUp = false;
+                if (_swallowTaskbarRUp && (GetAsyncKeyState(2) & 0x8000) == 0) _swallowTaskbarRUp = false;
+            }
+            if (!_input.Win || force || (quietKeys && !_winDown && !_ctrlEscSwallowed))
+                RemoveInput(true);
+            if (!_input.Mouse || force || (quietMouse && !_swallowStartUp && !_swallowTaskbarRUp))
+                RemoveInput(false);
+            if (Active && _input.Win && _kbdHook == IntPtr.Zero)
+            {
+                _lastKeyboard = now;
+                _kbdHook = SetWindowsHookEx(WH_KEYBOARD_LL, _kbdProc, GetModuleHandle(null), 0);
+                if (_kbdHook == IntPtr.Zero) _owner.InputLog("keyboard registration error " + Marshal.GetLastWin32Error());
+            }
+            if (Active && _input.Mouse && _mouseHook == IntPtr.Zero)
+            {
+                _lastMouse = now;
+                _mouseHook = SetWindowsHookEx(WH_MOUSE_LL, _mouseProc, GetModuleHandle(null), 0);
+                if (_mouseHook == IntPtr.Zero) _owner.InputLog("mouse registration error " + Marshal.GetLastWin32Error());
+            }
+            if (force) _owner.InputLog(reason + " keyboard=" + KeyboardActive + " mouse=" + MouseActive);
+        }
+
+        private bool _recoverPending;
+        private long _nextRecovery;
+        private void RecoverCallback(Exception error)
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (_recoverPending || !Active || now < _nextRecovery) return;
+            _nextRecovery = now + Stopwatch.Frequency * 30L;
+            _recoverPending = true;
+            _owner.InputLog("callback failed " + error.GetType().Name);
+            _inputPump.BeginInvoke(new Action(delegate
+            {
+                _recoverPending = false;
+                UpdateInput("callback recovery");
+            }));
+        }
+
+        private IntPtr SafeKeyboardHook(int code, IntPtr message, IntPtr data)
+        {
+            try { return KeyboardHookCallback(code, message, data); }
+            catch (Exception ex) { RecoverCallback(ex); return CallNextHookEx(IntPtr.Zero, code, message, data); }
+        }
+
+        private IntPtr SafeMouseHook(int code, IntPtr message, IntPtr data)
+        {
+            try { return MouseHookCallback(code, message, data); }
+            catch (Exception ex) { RecoverCallback(ex); return CallNextHookEx(IntPtr.Zero, code, message, data); }
+        }
+
+        private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            _lastKeyboard = Environment.TickCount;
+            if (Active && nCode >= 0 && _input.Win)
+            {
+                int msg = wParam.ToInt32();
+                bool isDown = (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+                bool isUp = (msg == WM_KEYUP || msg == WM_SYSKEYUP);
+
+                if (isDown || isUp)
+                {
+                    var info = (KBDLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(KBDLLHOOKSTRUCT));
+                    bool isInjected = (info.flags & LLKHF_INJECTED) != 0 || info.dwExtraInfo == MaskTag;
+                    if (!isInjected)
                     {
-                        bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                        bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                        bool altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-                        if (isDown && ctrlHeld && !shiftHeld && !altHeld)
+                        if (info.vkCode == VK_ESCAPE)
                         {
-                            _ctrlEscSwallowed = true;
-                            _dispatcher.BeginInvoke(new Action(delegate
+                            if (_ctrlEscSwallowed)
                             {
-                                if (_onToggle != null) _onToggle(null);
+                                if (isUp) _ctrlEscSwallowed = false;
+                                return (IntPtr)1;
+                            }
+                            bool ctrlHeld = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                            bool shiftHeld = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                            bool altHeld = (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                            if (isDown && ctrlHeld && !shiftHeld && !altHeld)
+                            {
+                                _ctrlEscSwallowed = true;
+                                _owner._dispatcher.BeginInvoke(new Action(delegate
+                                {
+                                    if (Active && _owner._onToggle != null) _owner._onToggle(null);
+                                }));
+                                return (IntPtr)1;
+                            }
+                        }
+
+                        bool isWinKey = (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN);
+                        if (isWinKey)
+                        {
+                            if (isDown)
+                            {
+                                bool modifiersHeld =
+                                    (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
+                                    (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                                    (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+                                if (modifiersHeld)
+                                {
+                                    _winCombo = true;
+                                }
+                                else if (!_winDown)
+                                {
+                                    _winDown = true;
+                                    _winCombo = false;
+                                }
+                            }
+                            else if (isUp)
+                            {
+                                if (_winDown && !_winCombo)
+                                {
+                                    _winDown = false;
+                                    _winCombo = false;
+                                    if (!SendMaskAndReleaseWin((ushort)info.vkCode))
+                                        return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+                                    _owner._dispatcher.BeginInvoke(new Action(delegate
+                                    {
+                                        if (Active && _owner._onToggle != null) _owner._onToggle(null);
+                                    }));
+                                    // Swallow raw Win KEYUP so 0xE8 mask arrives strictly before the synthetic Win KEYUP
+                                    return (IntPtr)1;
+                                }
+                                else
+                                {
+                                    _winDown = false;
+                                    _winCombo = false;
+                                }
+                            }
+                        }
+                        else if (_winDown && isDown)
+                        {
+                            _winCombo = true;
+                        }
+                    }
+                }
+            }
+            return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
+        }
+
+        private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            _lastMouse = Environment.TickCount;
+            if (Active && nCode >= 0)
+            {
+                int msg = wParam.ToInt32();
+                if (msg == WM_LBUTTONDOWN)
+                {
+                    _swallowStartUp = false;
+                    if (_winDown) _winCombo = true;
+                    var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    if (_input.Start && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0)
+                    {
+                        RECT btnRect;
+                        if (TryHitStartButton(info.pt, out btnRect))
+                        {
+                            _swallowStartUp = true;
+                            Rect captured = new Rect(btnRect.L, btnRect.T, btnRect.R - btnRect.L, btnRect.B - btnRect.T);
+                            _owner._dispatcher.BeginInvoke(new Action(delegate
+                            {
+                                if (Active && _owner._onToggle != null) _owner._onToggle(captured);
                             }));
                             return (IntPtr)1;
                         }
-                        if (isUp && _ctrlEscSwallowed)
-                        {
-                            _ctrlEscSwallowed = false;
-                            return (IntPtr)1;
-                        }
                     }
-
-                    bool isWinKey = (info.vkCode == VK_LWIN || info.vkCode == VK_RWIN);
-                    if (isWinKey)
-                    {
-                        if (isDown)
-                        {
-                            bool modifiersHeld =
-                                (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0 ||
-                                (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
-                                (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
-                            if (modifiersHeld)
-                            {
-                                _winCombo = true;
-                            }
-                            else if (!_winDown)
-                            {
-                                _winDown = true;
-                                _winCombo = false;
-                            }
-                        }
-                        else if (isUp)
-                        {
-                            if (_winDown && !_winCombo)
-                            {
-                                _winDown = false;
-                                _winCombo = false;
-                                if (!SendMaskAndReleaseWin((ushort)info.vkCode))
-                                    return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-                                _dispatcher.BeginInvoke(new Action(delegate
-                                {
-                                    if (_onToggle != null) _onToggle(null);
-                                }));
-                                // Swallow raw Win KEYUP so 0xE8 mask arrives strictly before the synthetic Win KEYUP
-                                return (IntPtr)1;
-                            }
-                            else
-                            {
-                                _winDown = false;
-                                _winCombo = false;
-                            }
-                        }
-                    }
-                    else if (_winDown && isDown)
-                    {
-                        _winCombo = true;
-                    }
+                    _owner.NotifyIfOutsideClick(info.pt, _input);
                 }
-            }
-        }
-        return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
-    }
-
-    private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
-    {
-        if (nCode >= 0)
-        {
-            int msg = wParam.ToInt32();
-            if (msg == WM_LBUTTONDOWN)
-            {
-                if (_winDown) _winCombo = true;
-                var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                if (_settings.InterceptStartButton && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0)
+                else if (msg == WM_RBUTTONDOWN)
                 {
-                    RECT btnRect;
-                    if (TryHitStartButton(info.pt, out btnRect))
+                    _swallowTaskbarRUp = false;
+                    var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    if (_input.Context && _owner._onTaskbarRightClick != null &&
+                        (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0 && _owner.IsEmptyTaskbarPoint(info.pt))
                     {
-                        _swallowStartUp = true;
-                        Rect captured = new Rect(btnRect.L, btnRect.T, btnRect.R - btnRect.L, btnRect.B - btnRect.T);
-                        _dispatcher.BeginInvoke(new Action(delegate
-                        {
-                            if (_onToggle != null) _onToggle(captured);
-                        }));
+                        _swallowTaskbarRUp = true;
                         return (IntPtr)1;
                     }
+                    _owner.NotifyIfOutsideClick(info.pt, _input);
                 }
-                NotifyIfOutsideClick(info.pt);
-            }
-            else if (msg == WM_RBUTTONDOWN)
-            {
-                var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                if (_settings.HookTaskbarContextMenu && _onTaskbarRightClick != null &&
-                    (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0 && IsEmptyTaskbarPoint(info.pt))
+                else if (msg == WM_RBUTTONUP && _swallowTaskbarRUp)
                 {
-                    _swallowTaskbarRUp = true;
+                    _swallowTaskbarRUp = false;
+                    var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    POINT logical;
+                    if(!GetCursorPos(out logical))logical=info.pt;
+                    System.Windows.Point pt = new System.Windows.Point(logical.X,logical.Y);
+                    _owner._dispatcher.BeginInvoke(new Action(delegate
+                    {
+                        if (Active && _owner._onTaskbarRightClick != null) _owner._onTaskbarRightClick(pt);
+                    }));
                     return (IntPtr)1;
                 }
-                NotifyIfOutsideClick(info.pt);
-            }
-            else if (msg == WM_RBUTTONUP && _swallowTaskbarRUp)
-            {
-                _swallowTaskbarRUp = false;
-                var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                POINT logical;
-                if(!GetCursorPos(out logical))logical=info.pt;
-                System.Windows.Point pt = new System.Windows.Point(logical.X,logical.Y);
-                _dispatcher.BeginInvoke(new Action(delegate
+                else if (msg == WM_MBUTTONDOWN)
                 {
-                    if (_onTaskbarRightClick != null) _onTaskbarRightClick(pt);
-                }));
-                return (IntPtr)1;
+                    var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                    _owner.NotifyIfOutsideClick(info.pt, _input);
+                }
+                else if (msg == WM_LBUTTONUP && _swallowStartUp)
+                {
+                    _swallowStartUp = false;
+                    return (IntPtr)1;
+                }
             }
-            else if (msg == WM_MBUTTONDOWN)
-            {
-                var info = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                NotifyIfOutsideClick(info.pt);
-            }
-            else if (msg == WM_LBUTTONUP && _swallowStartUp)
-            {
-                _swallowStartUp = false;
-                return (IntPtr)1;
-            }
+            return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
         }
-        return CallNextHookEx(_mouseHook, nCode, wParam, lParam);
     }
 
     [DllImport("user32.dll")] private static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
@@ -1005,33 +1243,40 @@ public class LumenShellIntegration : IDisposable
     {
         if (_disposed) return;
         if (Interlocked.Exchange(ref _refreshingCache, 1) != 0) return;
+        bool complete = false;
         try
         {
             using(PhysicalPixels.Enter()){
             var rects = new List<RECT>();
             IntPtr primary = FindWindow("Shell_TrayWnd", null);
-            if (primary != IntPtr.Zero) CollectTaskbarRects(primary, rects);
+            if (primary == IntPtr.Zero || !CollectTaskbarRects(primary, rects)) return;
 
             IntPtr sec = IntPtr.Zero;
             while ((sec = FindWindowEx(IntPtr.Zero, sec, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
             {
-                CollectTaskbarRects(sec, rects);
+                if (!CollectTaskbarRects(sec, rects)) return;
             }
 
             _taskbarOccupied = rects.ToArray();
+            _cacheTimestamp = Stopwatch.GetTimestamp();
+            complete = true;
             }
         }
         catch { }
         finally
         {
+            if (!complete) _taskbarOccupied = new RECT[0];
             Interlocked.Exchange(ref _refreshingCache, 0);
         }
     }
 
-    private static void CollectTaskbarRects(IntPtr trayHwnd, List<RECT> rects)
+    private long _cacheTimestamp;
+
+    private static bool CollectTaskbarRects(IntPtr trayHwnd, List<RECT> rects)
     {
         RECT trayRect;
-        if (!GetWindowRect(trayHwnd, out trayRect)) return;
+        if (!GetWindowRect(trayHwnd, out trayRect)) return false;
+        int before = rects.Count;
         int trayW = trayRect.R - trayRect.L;
 
         try
@@ -1053,10 +1298,11 @@ public class LumenShellIntegration : IDisposable
                         B = (int)Math.Ceiling(r.Bottom)
                     });
                 }
-                catch { }
+                catch { return false; }
             }
         }
-        catch { }
+        catch { return false; }
+        if (rects.Count == before) return false;
 
         IntPtr notify = FindWindowEx(trayHwnd, IntPtr.Zero, "TrayNotifyWnd", null);
         RECT nr;
@@ -1064,6 +1310,7 @@ public class LumenShellIntegration : IDisposable
         {
             rects.Add(nr);
         }
+        return true;
     }
 
     private static bool PointInRect(POINT pt, RECT r)
@@ -1097,6 +1344,7 @@ public class LumenShellIntegration : IDisposable
         if (notify != IntPtr.Zero && GetWindowRect(notify, out nr) && PointInRect(pt, nr)) return false;
 
         RECT[] occ = _taskbarOccupied;
+        if (occ.Length == 0 || Stopwatch.GetTimestamp() - Interlocked.Read(ref _cacheTimestamp) > 8L * Stopwatch.Frequency) return false;
         for (int i = 0; i < occ.Length; i++)
         {
             if (PointInRect(pt, occ[i])) return false;
@@ -1173,9 +1421,9 @@ public class LumenShellIntegration : IDisposable
         return true;
     }
 
-    private void NotifyIfOutsideClick(POINT pt)
+    private void NotifyIfOutsideClick(POINT pt, InputOptions options)
     {
-        if (_onOutsideClick == null || !_settings.HideOnDeactivate || !_settings.ResidentInTray) return;
+        if (_onOutsideClick == null || !options.Hide || !options.Resident) return;
         if (_hwnd == IntPtr.Zero || !IsWindowVisible(_hwnd)) return;
 
         using (PhysicalPixels.Enter())
@@ -1224,7 +1472,7 @@ public class LumenShellIntegration : IDisposable
 
     public void OpenNativeStartMenu()
     {
-        _bypassUntil = Environment.TickCount + 400;
+        // Both synthetic events carry MaskTag. Never bypass unrelated physical keys.
         INPUT[] inputs = new INPUT[2];
         inputs[0].type = INPUT_KEYBOARD;
         inputs[0].u.ki.wVk = VK_LWIN;
@@ -1275,16 +1523,16 @@ public class LumenShellIntegration : IDisposable
             _taskbarCacheTimer = null;
         }
 
-        if (_kbdHook != IntPtr.Zero)
+        SystemEvents.PowerModeChanged -= PowerChanged;
+        SystemEvents.SessionSwitch -= SessionChanged;
+        if (_watchdog != null) _watchdog.Dispose();
+        InputWorker worker;
+        lock (_workerGate)
         {
-            try { UnhookWindowsHookEx(_kbdHook); } catch { }
-            _kbdHook = IntPtr.Zero;
+            worker = _worker;
+            if (worker != null) worker.Stop();
         }
-        if (_mouseHook != IntPtr.Zero)
-        {
-            try { UnhookWindowsHookEx(_mouseHook); } catch { }
-            _mouseHook = IntPtr.Zero;
-        }
+        if (worker != null) worker.Join();
         DetachHwndHook();
 
         if (_trayIcon != null)

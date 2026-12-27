@@ -80,84 +80,116 @@ public class LumenSettings
         return "Menu";
     }
 
+    private static bool ReadBool(XElement doc, string key, bool fallback)
+    {
+        string raw = (string)doc.Attribute(key);
+        if (raw == null) return fallback;
+        raw = raw.Trim();
+        if (raw == "1") return true;
+        if (raw == "0") return false;
+        bool value;
+        return bool.TryParse(raw, out value) ? value : fallback;
+    }
+
+    private bool loaded;
+    private XElement original;
+    private XElement lastSaved;
+    internal bool ReadOnly { get; private set; }
+    internal Action SaveFailed;
+
+    private static XElement ReadDocument(string path)
+    {
+        try
+        {
+            using (var stream = File.OpenRead(path))
+            {
+                var doc = XElement.Load(stream);
+                if (doc.Name != "settings") throw new InvalidDataException("Invalid settings root");
+                return doc;
+            }
+        }
+        catch (FileNotFoundException) { return null; }
+    }
+
+    private XElement LoadDocument(string path)
+    {
+        try { return ReadDocument(path); }
+        catch (IOException) { ReadOnly = true; }
+        catch (InvalidDataException) { ReadOnly = true; }
+        catch (UnauthorizedAccessException) { ReadOnly = true; }
+        catch (System.Xml.XmlException) { ReadOnly = true; }
+        return null;
+    }
+
     public static LumenSettings Load(string root)
     {
-        var s = new LumenSettings();
+        var s = new LumenSettings { loaded = true };
         string path = Path.Combine(root, "settings.xml");
-        string glassPath = Path.Combine(root, "glass.txt");
-
-        if (File.Exists(path))
+        // A failed read keeps this session read-only even if the lock later clears.
+        var doc = s.LoadDocument(path) ?? s.LoadDocument(path + ".bak");
+        if (doc != null)
         {
+            s.original = doc;
+            int tr = ReadInt(doc, "transparency", s.Transparency);
+            s.Transparency = Clamp(tr, 20, 90);
+            string ink = (string)doc.Attribute("textMode");
+            s.TextMode = ink == "Light" || ink == "Dark" ? ink : "Auto";
+            s.GlassBase = ParseBase((string)doc.Attribute("glassBase")) ?? DefaultBase;
+            s.GlassTone = ReadInt(doc, "glassTone", s.GlassTone);
+            s.GlassHighlight = ReadInt(doc, "glassHighlight", s.GlassHighlight);
+            s.GlassRim = ReadInt(doc, "glassRim", s.GlassRim);
+            s.GlassTile = ReadInt(doc, "glassTile", s.GlassTile);
+            s.NormalizeGlass();
+            s.KeepMenuOpen = ReadBool(doc, "keepMenuOpen", false);
+            s.DynamicGlint = ReadBool(doc, "dynamicGlint", false);
+            s.ShowTopOpacity = ReadBool(doc, "showTopOpacity", s.ShowTopOpacity);
+            s.ShowFooterHints = ReadBool(doc, "showFooterHints", s.ShowFooterHints);
+            s.WindowPosition = NormalizePosition((string)doc.Attribute("windowPosition"));
+            s.DynamicTaskbarGlass = ReadBool(doc, "dynamicTaskbarGlass", s.DynamicTaskbarGlass);
+
+            s.ResidentInTray = ReadBool(doc, "residentInTray", s.ResidentInTray);
+            s.ShowTrayIcon = ReadBool(doc, "showTrayIcon", s.ShowTrayIcon);
+            s.HideOnDeactivate = ReadBool(doc, "hideOnDeactivate", s.HideOnDeactivate);
+            s.HideOnLaunch = ReadBool(doc, "hideOnLaunch", s.HideOnLaunch);
+            s.InterceptWinKey = ReadBool(doc, "interceptWinKey", s.InterceptWinKey);
+            s.InterceptStartButton = ReadBool(doc, "interceptStartButton", s.InterceptStartButton);
+            s.HookTaskbarContextMenu = ReadBool(doc, "hookTaskbarContextMenu", s.HookTaskbarContextMenu);
+            s.SyncWindowsStartPins = ReadBool(doc, "syncWindowsStartPins", s.SyncWindowsStartPins);
+            s.EnableGlobalHotkey = ReadBool(doc, "enableGlobalHotkey", s.EnableGlobalHotkey);
+            s.AutoStart = ReadBool(doc, "autoStart", s.AutoStart);
+
+            s.PowerMode = NormalizePowerMode((string)doc.Attribute("powerMode"));
+            s.ShowSleep = ReadBool(doc, "showSleep", s.ShowSleep);
+            s.ShowHibernate = ReadBool(doc, "showHibernate", s.ShowHibernate);
+            s.ShowLock = ReadBool(doc, "showLock", s.ShowLock);
+            s.ShowSignOut = ReadBool(doc, "showSignOut", s.ShowSignOut);
+            s.lastSaved = s.ToDocument();
+        }
+        else if (!s.ReadOnly)
+        {
+            string glassPath = Path.Combine(root, "glass.txt");
             try
             {
-                var doc = XElement.Load(path);
-                int tr = (int?)doc.Attribute("transparency") ?? s.Transparency;
-                s.Transparency = Clamp(tr, 20, 90);
-                string ink=(string)doc.Attribute("textMode");
-                s.TextMode=ink=="Light"||ink=="Dark"?ink:"Auto";
-                s.GlassBase=ParseBase((string)doc.Attribute("glassBase"))??DefaultBase;
-                s.GlassTone = ReadInt(doc, "glassTone", s.GlassTone);
-                s.GlassHighlight = ReadInt(doc, "glassHighlight", s.GlassHighlight);
-                s.GlassRim = ReadInt(doc, "glassRim", s.GlassRim);
-                s.GlassTile = ReadInt(doc, "glassTile", s.GlassTile);
-                s.NormalizeGlass();
-                s.KeepMenuOpen = (bool?)doc.Attribute("keepMenuOpen") ?? false;
-                s.DynamicGlint = (bool?)doc.Attribute("dynamicGlint") ?? false;
-                s.ShowTopOpacity = (bool?)doc.Attribute("showTopOpacity") ?? s.ShowTopOpacity;
-                s.ShowFooterHints = (bool?)doc.Attribute("showFooterHints") ?? s.ShowFooterHints;
-                s.WindowPosition = NormalizePosition((string)doc.Attribute("windowPosition"));
-                s.DynamicTaskbarGlass = (bool?)doc.Attribute("dynamicTaskbarGlass") ?? s.DynamicTaskbarGlass;
-
-                s.ResidentInTray = (bool?)doc.Attribute("residentInTray") ?? s.ResidentInTray;
-                s.ShowTrayIcon = (bool?)doc.Attribute("showTrayIcon") ?? s.ShowTrayIcon;
-                s.HideOnDeactivate = (bool?)doc.Attribute("hideOnDeactivate") ?? s.HideOnDeactivate;
-                s.HideOnLaunch = (bool?)doc.Attribute("hideOnLaunch") ?? s.HideOnLaunch;
-                s.InterceptWinKey = (bool?)doc.Attribute("interceptWinKey") ?? s.InterceptWinKey;
-                s.InterceptStartButton = (bool?)doc.Attribute("interceptStartButton") ?? s.InterceptStartButton;
-                s.HookTaskbarContextMenu = (bool?)doc.Attribute("hookTaskbarContextMenu") ?? s.HookTaskbarContextMenu;
-                s.SyncWindowsStartPins = (bool?)doc.Attribute("syncWindowsStartPins") ?? s.SyncWindowsStartPins;
-                s.EnableGlobalHotkey = (bool?)doc.Attribute("enableGlobalHotkey") ?? s.EnableGlobalHotkey;
-                s.AutoStart = (bool?)doc.Attribute("autoStart") ?? s.AutoStart;
-
-                s.PowerMode = NormalizePowerMode((string)doc.Attribute("powerMode"));
-                s.ShowSleep = (bool?)doc.Attribute("showSleep") ?? s.ShowSleep;
-                s.ShowHibernate = (bool?)doc.Attribute("showHibernate") ?? s.ShowHibernate;
-                s.ShowLock = (bool?)doc.Attribute("showLock") ?? s.ShowLock;
-                s.ShowSignOut = (bool?)doc.Attribute("showSignOut") ?? s.ShowSignOut;
+                int value;
+                if (int.TryParse(File.ReadAllText(glassPath).Trim(), out value))
+                    s.Transparency = Clamp(value, 20, 90);
             }
-            catch
-            {
-                // Fall back to defaults on malformed XML
-            }
+            catch (FileNotFoundException) { }
+            catch (IOException) { s.ReadOnly = true; }
+            catch (UnauthorizedAccessException) { s.ReadOnly = true; }
         }
-        else if (File.Exists(glassPath))
-        {
-            try
-            {
-                int v;
-                if (int.TryParse(File.ReadAllText(glassPath).Trim(), out v))
-                {
-                    s.Transparency = Clamp(v, 20, 90);
-                }
-            }
-            catch (IOException)
-            {
-            }
-        }
-
+        if (s.ReadOnly) s.SyncWindowsStartPins = false;
         return s;
     }
 
-    public void Save(string root)
+    private XElement ToDocument()
     {
         Transparency = Clamp(Transparency, 20, 90);
         NormalizeGlass();
         WindowPosition = NormalizePosition(WindowPosition);
         PowerMode = NormalizePowerMode(PowerMode);
 
-        string path = Path.Combine(root, "settings.xml");
-        string tmp = path + ".tmp";
-        var doc = new XElement("settings",
+        return new XElement("settings",
             new XAttribute("transparency", Transparency),
             new XAttribute("textMode",TextMode),
             new XAttribute("glassBase",ParseBase(GlassBase)??DefaultBase),
@@ -186,20 +218,57 @@ public class LumenSettings
             new XAttribute("showHibernate", ShowHibernate),
             new XAttribute("showLock", ShowLock),
             new XAttribute("showSignOut", ShowSignOut));
+    }
 
-        doc.Save(tmp);
-        if (File.Exists(path))
-            File.Replace(tmp, path, null);
-        else
-            File.Move(tmp, path);
+    public void Save(string root)
+    {
+        if (!ReadOnly)
+        {
+            try
+            {
+                SaveCore(root);
+                return;
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            catch (InvalidDataException) { }
+            catch (System.Xml.XmlException) { }
+        }
+        if (SaveFailed != null) SaveFailed();
+    }
 
+    private void SaveCore(string root)
+    {
+        var doc = ToDocument();
+        string path = Path.Combine(root, "settings.xml");
+        if (XNode.DeepEquals(lastSaved, doc) && File.Exists(path)) return;
+
+        var current = ReadDocument(path);
+        if (loaded && current != null && !XNode.DeepEquals(original, current))
+            throw new IOException("Settings changed on disk");
+
+        // Retain fields written by other builds.
+        var source = original ?? current;
+        var merged = source == null ? new XElement("settings") : new XElement(source);
+        foreach (var attr in doc.Attributes()) merged.SetAttributeValue(attr.Name, attr.Value);
+        string tmp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
-            File.WriteAllText(Path.Combine(root, "glass.txt"), Transparency.ToString());
+            merged.Save(tmp);
+            if (current != null) File.Replace(tmp, path, path + ".bak");
+            else File.Move(tmp, path);
+            loaded = true;
+            original = merged;
+            lastSaved = doc;
         }
-        catch (IOException)
+        finally
         {
+            if (File.Exists(tmp)) File.Delete(tmp);
         }
+
+        try { File.WriteAllText(Path.Combine(root, "glass.txt"), Transparency.ToString()); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 
     public void ResetDefaults()

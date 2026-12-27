@@ -49,6 +49,46 @@ class VerifyIntegration
         pins.Save(Path.Combine(root,"pins.xml"));
     }
 
+    // Exercise the real dispatcher with all global input hooks disabled.
+    static void VerifyWatchdog(Lumen win)
+    {
+        var options = new LumenSettings { InterceptWinKey = false, InterceptStartButton = false,
+            HookTaskbarContextMenu = false, HideOnDeactivate = false, ShowTrayIcon = false };
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        using (var shell = new LumenShellIntegration(win, win.Dispatcher, options, null, null, null, null))
+        using (var entered = new System.Threading.ManualResetEvent(false))
+        using (var release = new System.Threading.ManualResetEvent(false))
+        {
+            var type = shell.GetType();
+            type.GetMethod("ConfigureInput", flags).Invoke(shell, null);
+            var workerField = type.GetField("_worker", flags);
+            var worker = workerField.GetValue(shell);
+            var pumpField = worker.GetType().GetField("_inputPump", flags);
+            Check(System.Threading.SpinWait.SpinUntil(() => pumpField.GetValue(worker) != null, 3000), "Input dispatcher starts");
+            var pump = (System.Windows.Threading.Dispatcher)pumpField.GetValue(worker);
+            pump.BeginInvoke(new Action(delegate { entered.Set(); release.WaitOne(5000); }));
+            try
+            {
+                Check(entered.WaitOne(3000), "Simulated dispatcher stall reached");
+                var probe = type.GetMethod("CheckWorker", flags);
+                probe.Invoke(shell, new object[] { null });
+                Check(workerField.GetValue(shell) == worker, "One delayed probe does not replace worker");
+                worker.GetType().GetField("_probeStarted", flags).SetValue(worker,
+                    System.Diagnostics.Stopwatch.GetTimestamp() - 90L * System.Diagnostics.Stopwatch.Frequency);
+                probe.Invoke(shell, new object[] { null });
+                var replacement = workerField.GetValue(shell);
+                Check(replacement != worker && System.Threading.SpinWait.SpinUntil(() => pumpField.GetValue(replacement) != null, 3000),
+                    "Independent watchdog replaces stalled input dispatcher");
+                Check(!shell.IsKeyboardHookActive && !shell.IsMouseHookActive, "Watchdog respects disabled input");
+            }
+            finally
+            {
+                release.Set();
+                Check(System.Threading.SpinWait.SpinUntil(() => pump.HasShutdownFinished, 3000), "Retired dispatcher shuts down after unblock");
+            }
+        }
+    }
+
     [STAThread]
     static int Main(string[] args)
     {
@@ -99,6 +139,22 @@ class VerifyIntegration
             s2.ResetDefaults();
             Check(s2.Transparency == 57 && !s2.ShowTopOpacity && !s2.ShowFooterHints && !s2.ShowTrayIcon && s2.InterceptWinKey && s2.HookTaskbarContextMenu && s2.DynamicTaskbarGlass && s2.WindowPosition == "Center" && s2.PowerMode == "Menu", "ResetDefaults restores all fields");
 
+            string damagedDir = Directory.CreateDirectory(Path.Combine(tempDir, "faults")).FullName;
+            string damagedPath = Path.Combine(damagedDir, "settings.xml");
+            File.WriteAllText(damagedPath, "<settings transparency='bad' keepMenuOpen='invalid' interceptWinKey='false' glassTile='135' />");
+            var repairedSettings = LumenSettings.Load(damagedDir);
+            Check(!repairedSettings.InterceptWinKey && repairedSettings.GlassTile == 135, "Invalid fields do not discard unrelated preferences");
+            repairedSettings.ShowHibernate = !repairedSettings.ShowHibernate;
+            repairedSettings.Save(damagedDir);
+            Check(File.ReadAllText(damagedPath + ".bak").Contains("transparency='bad'"), "Settings backup preserves original bytes");
+            Check(!LumenSettings.Load(damagedDir).InterceptWinKey, "Saving repaired settings preserves disabled takeover");
+            string intact = File.ReadAllText(damagedPath);
+            LumenSettings unavailable;
+            using (File.Open(damagedPath, FileMode.Open, FileAccess.Read, FileShare.None))
+                unavailable = LumenSettings.Load(damagedDir);
+            try { unavailable.Save(damagedDir); } catch (IOException) { }
+            Check(File.ReadAllText(damagedPath) == intact, "Failed load cannot overwrite preferences after unlock");
+
             // 4. Account API
             string name = LumenAccount.DisplayName();
             var avatar = LumenAccount.Avatar();
@@ -110,6 +166,7 @@ class VerifyIntegration
             Lumen.SuppressShellHooks = true;
             var app = new Application();
             var win = new Lumen();
+            VerifyWatchdog(win);
             string tempPins = Path.Combine(root,"pins.xml");
             Check(win.file==tempPins && win.usagePath==Path.Combine(root,"usage.xml"),"Layout and usage isolated before construction");
             Check(win.Title == "START", "Window title is START");
@@ -362,7 +419,23 @@ class VerifyIntegration
             // Seed baseline snapshot just like outputs\Lumen\cloudsync.txt so we test incremental delta
             LumenCloudSync.SaveSyncedSnapshot(syncTemp, cloudIds);
             int beforeSync = win.pins.Count;
-            bool syncChanged1 = win.ApplyCloudSyncDelta(syntheticWithFolder, syncTemp);
+            string snapshot = Path.Combine(syncTemp, "cloudsync.txt");
+            string priorLayout = File.ReadAllText(tempPins);
+            using (File.Open(snapshot, FileMode.Open, FileAccess.Read, FileShare.None))
+            {
+                Check(!win.ApplyCloudSyncDelta(syntheticWithFolder, syncTemp), "Locked snapshot defers sync");
+                Check(win.pins.Count == beforeSync && File.ReadAllText(tempPins) == priorLayout,
+                    "Locked snapshot preserves memory and disk layout");
+            }
+            bool syncChanged1;
+            using (File.Open(snapshot, FileMode.Open, FileAccess.Read, FileShare.Read))
+            {
+                syncChanged1 = win.ApplyCloudSyncDelta(syntheticWithFolder, syncTemp);
+                var token = (string)Lumen.ReadLayout(tempPins).Attribute("cloudSync");
+                Check(File.Exists(Path.Combine(syncTemp, token + ".pending")), "Layout records blocked snapshot for restart");
+            }
+            Check(!win.ApplyCloudSyncDelta(syntheticWithFolder, syncTemp) && !Directory.GetFiles(syncTemp, "*.pending").Any(),
+                "Retry completes snapshot without applying the delta twice");
             Check(syncChanged1, "Initial CloudSync delta applied");
             Check(win.pins.Any(p => p.Group == Lumen.StandaloneGroupKey && p.Target.Equals(syntheticFolder, StringComparison.OrdinalIgnoreCase)),
                 "Synthetic folder synced into standalone area (NOT 常用)");
