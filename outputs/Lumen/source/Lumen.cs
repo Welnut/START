@@ -52,6 +52,7 @@ class Lumen : Window {
  const string DefaultHintText="拖图标排序  ·  拖组名移动  ·  单击组名改名  ·  拖右下角按格缩放";
  const string MutexName="Local\\START_LiquidGlass_Mutex";
  const string ToggleEventName="Local\\START_LiquidGlass_Toggle";
+ const string ExitEventName="Local\\START_LiquidGlass_Exit";
 
  internal static string ResolveDataRoot(string[] cliArgs){
   if(cliArgs!=null){
@@ -74,7 +75,7 @@ class Lumen : Window {
   return appData;
  }
  static string root=ResolveDataRoot(Environment.GetCommandLineArgs());
- static EventWaitHandle toggleEvent,propertiesEvent;
+ static EventWaitHandle toggleEvent,propertiesEvent,exitEvent;
  static ManualResetEvent stopWaitEvent;
  internal static bool SuppressShellHooks;
  internal static bool StartInBackground;
@@ -172,26 +173,34 @@ class Lumen : Window {
  }
 
  [STAThread] static void Main(string[] args){
-  bool wantBg=false,wantProps=false;
+  bool wantBg=false,wantProps=false,wantExit=false;
   if(args!=null){
    foreach(var a in args){
     if(string.Equals(a,"--background",StringComparison.OrdinalIgnoreCase)||string.Equals(a,"--tray",StringComparison.OrdinalIgnoreCase))wantBg=true;
     else if(string.Equals(a,"--properties",StringComparison.OrdinalIgnoreCase))wantProps=true;
+    else if(string.Equals(a,"--exit",StringComparison.OrdinalIgnoreCase))wantExit=true;
    }
   }
   bool createdNew;
   using(var gate=new Mutex(true,MutexName,out createdNew)){
    if(!createdNew){
     try{
+     if(wantExit){
+      using(var ev=EventWaitHandle.OpenExisting(ExitEventName)){ev.Set();}
+      try{gate.WaitOne(5000);}catch(AbandonedMutexException){}
+      return;
+     }
      if(wantBg&&!wantProps)return;
      using(var ev=EventWaitHandle.OpenExisting(wantProps?ToggleEventName+"_Properties":ToggleEventName)){ev.Set();}
     }catch{}
     return;
    }
+   if(wantExit)return;
    StartInBackground=wantBg;
    StartWithProperties=wantProps;
    toggleEvent=new EventWaitHandle(false,EventResetMode.AutoReset,ToggleEventName);
    propertiesEvent=new EventWaitHandle(false,EventResetMode.AutoReset,ToggleEventName+"_Properties");
+   exitEvent=new EventWaitHandle(false,EventResetMode.AutoReset,ExitEventName);
    stopWaitEvent=new ManualResetEvent(false);
    try{
     var app=new Application();
@@ -199,12 +208,12 @@ class Lumen : Window {
     var win=new Lumen();
     app.MainWindow=win;
     var waiter=new Thread(delegate(){
-     WaitHandle[] handles=new WaitHandle[]{stopWaitEvent,toggleEvent,propertiesEvent};
+     WaitHandle[] handles=new WaitHandle[]{stopWaitEvent,toggleEvent,propertiesEvent,exitEvent};
      while(true){
       int idx=WaitHandle.WaitAny(handles);
       if(idx==0)break;
       win.Dispatcher.BeginInvoke(new Action(delegate{
-       if(!win.exiting){if(idx==2)win.OpenProperties();else win.ToggleStartWindow(null);}
+       if(!win.exiting){if(idx==3)win.ExitApplication();else if(idx==2)win.OpenProperties();else win.ToggleStartWindow(null);}
       }));
      }
     }){IsBackground=true};
@@ -226,6 +235,7 @@ class Lumen : Window {
     MessageBox.Show(ex.Message,"START");
    }finally{
     if(stopWaitEvent!=null){try{stopWaitEvent.Set();}catch{}}
+    if(exitEvent!=null){exitEvent.Dispose();exitEvent=null;}
     if(propertiesEvent!=null){propertiesEvent.Dispose();propertiesEvent=null;}
     if(toggleEvent!=null){toggleEvent.Dispose();toggleEvent=null;}
     if(stopWaitEvent!=null){stopWaitEvent.Dispose();stopWaitEvent=null;}

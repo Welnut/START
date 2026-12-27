@@ -464,6 +464,39 @@ class VerifyIntegration
             string engineNext2 = LumenTaskbarGlass.EnsureEngineInclude(engineNext, "SearchHost.exe");
             Check(engineNext2 == engineNext, "EnsureEngineInclude is idempotent");
 
+            // 5e. Windhawk root resolution (disabled, standard edition, custom portable, bundled portable)
+            {
+                string whStage = Directory.CreateDirectory(Path.Combine(tempDir, "wh-resolve")).FullName;
+                string whMarker = Path.Combine(whStage, "windhawk-path.txt");
+                string whEngine;
+
+                File.WriteAllText(whMarker, "disabled");
+                Check(LumenTaskbarGlass.ResolveWindhawkRoot(whStage, out whEngine) == null && whEngine == null,
+                    "ResolveWindhawkRoot disables integration when windhawk-path.txt is disabled");
+
+                string whStd = Directory.CreateDirectory(Path.Combine(whStage, "Path With Spaces")).FullName;
+                File.WriteAllBytes(Path.Combine(whStd, "windhawk.exe"), new byte[0]);
+                File.WriteAllText(Path.Combine(whStd, "windhawk.ini"), "[Storage]\r\nPortable=0\r\nAppDataPath=CustomData\r\n", System.Text.Encoding.Unicode);
+                File.WriteAllText(whMarker, whStd, new System.Text.UTF8Encoding(true));
+                Check(LumenTaskbarGlass.ResolveWindhawkRoot(whStage, out whEngine) == whStd && whEngine == null,
+                    "ResolveWindhawkRoot reuses standard edition without writing portable INIs");
+
+                File.WriteAllText(Path.Combine(whStd, "windhawk.ini"), "[Storage]\r\nPortable=1\r\nAppDataPath=CustomData\r\nEnginePath=Eng\\1.7.3\r\n", System.Text.Encoding.Unicode);
+                string engDir = Directory.CreateDirectory(Path.Combine(whStd, @"Eng\1.7.3")).FullName;
+                File.WriteAllText(Path.Combine(engDir, "engine.ini"), "[Storage]\r\nPortable=1\r\nAppDataPath=..\\..\\CustomData\\EngineAlt\r\n", System.Text.Encoding.Unicode);
+                string expectedEng = Path.GetFullPath(Path.Combine(engDir, @"..\..\CustomData\EngineAlt"));
+                Check(LumenTaskbarGlass.ResolveWindhawkRoot(whStage, out whEngine) == whStd && string.Equals(whEngine, expectedEng, StringComparison.OrdinalIgnoreCase),
+                    "ResolveWindhawkRoot resolves custom portable AppDataPath and EnginePath");
+
+                File.Delete(whMarker);
+                string whBundled = Directory.CreateDirectory(Path.Combine(whStage, "Windhawk")).FullName;
+                File.WriteAllBytes(Path.Combine(whBundled, "windhawk.exe"), new byte[0]);
+                File.WriteAllText(Path.Combine(whBundled, "windhawk.ini"), "[Storage]\r\nPortable=1\r\nAppDataPath=AppData\r\n", System.Text.Encoding.Unicode);
+                string expectedBundledEng = Path.GetFullPath(Path.Combine(whBundled, @"AppData\Engine"));
+                Check(LumenTaskbarGlass.ResolveWindhawkRoot(whStage, out whEngine) == whBundled && string.Equals(whEngine, expectedBundledEng, StringComparison.OrdinalIgnoreCase),
+                    "ResolveWindhawkRoot resolves bundled portable Windhawk directory");
+            }
+
             bool maxProbe = LumenTaskbarGlass.HasMaximizedWindowOnPrimaryMonitor();
             Console.WriteLine("Primary maximized sample: " + maxProbe);
 

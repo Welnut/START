@@ -1,8 +1,17 @@
 # This workspace also stores private runtime snapshots and historical builds.
 /*
 !/.gitignore
+!/LICENSE
 !/README.md
 !/build.ps1
+!/package.ps1
+!/installer/
+/installer/*
+!/installer/START.nsi
+!/installer/setup-windhawk.ps1
+!/installer/mods/
+/installer/mods/*
+!/installer/mods/*.wh.cpp
 !/outputs/
 /outputs/*
 !/outputs/Lumen/

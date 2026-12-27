@@ -6,6 +6,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Windows.Threading;
+using Microsoft.Win32;
 
 public class LumenTaskbarGlass : IDisposable
 {
@@ -119,31 +120,167 @@ public class LumenTaskbarGlass : IDisposable
 
     public bool? LastMaximizedState { get { return _lastPrimaryMax; } }
 
+    private static Dictionary<string, string> ReadStorage(string path)
+    {
+        var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        bool inStorage = false;
+        foreach (string raw in File.ReadLines(path))
+        {
+            string line = raw.Trim();
+            if (line.StartsWith("["))
+                inStorage = line.Equals("[Storage]", StringComparison.OrdinalIgnoreCase);
+            int separator = line.IndexOf('=');
+            if (inStorage && separator > 0)
+                values[line.Substring(0, separator).Trim()] = line.Substring(separator + 1).Trim().Trim('"');
+        }
+        return values;
+    }
+
+    private static string StoragePath(string root, string value)
+    {
+        string path = Environment.ExpandEnvironmentVariables(value);
+        return Path.GetFullPath(Path.Combine(root, path));
+    }
+
+    private static string FindSystemWindhawkRoot()
+    {
+        try
+        {
+            string[] regChecks = new string[]
+            {
+                @"SOFTWARE\Windhawk",
+                @"Software\Windhawk",
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Windhawk",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\Windhawk",
+                @"Software\Microsoft\Windows\CurrentVersion\Uninstall\Windhawk"
+            };
+            RegistryKey[] hives = new RegistryKey[]
+            {
+                Registry.LocalMachine,
+                Registry.CurrentUser,
+                Registry.LocalMachine,
+                Registry.LocalMachine,
+                Registry.CurrentUser
+            };
+            for (int i = 0; i < regChecks.Length; i++)
+            {
+                try
+                {
+                    using (var key = hives[i].OpenSubKey(regChecks[i]))
+                    {
+                        if (key == null) continue;
+                        string loc = key.GetValue("InstallLocation") as string;
+                        if (string.IsNullOrWhiteSpace(loc))
+                        {
+                            string uninst = key.GetValue("UninstallString") as string;
+                            if (!string.IsNullOrWhiteSpace(uninst))
+                            {
+                                string cleaned = uninst.Trim().Trim('"');
+                                int exeIdx = cleaned.IndexOf(".exe", StringComparison.OrdinalIgnoreCase);
+                                if (exeIdx > 0) cleaned = cleaned.Substring(0, exeIdx + 4).Trim().Trim('"');
+                                loc = Path.GetDirectoryName(cleaned);
+                            }
+                        }
+                        if (!string.IsNullOrWhiteSpace(loc) && File.Exists(Path.Combine(loc.Trim().Trim('"'), "windhawk.exe")))
+                            return Path.GetFullPath(loc.Trim().Trim('"'));
+                    }
+                }
+                catch { }
+            }
+        }
+        catch { }
+
+        string[] fallbacks = new string[]
+        {
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Windhawk"),
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Windhawk")
+        };
+        foreach (string dir in fallbacks)
+        {
+            if (!string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, "windhawk.exe")))
+                return Path.GetFullPath(dir);
+        }
+        return null;
+    }
+
+    // A null root disables integration. A null engine alone means Windhawk owns
+    // its settings (installed edition), so START must not write portable INIs.
+    internal static string ResolveWindhawkRoot(string appDir, out string engine)
+    {
+        engine = null;
+        string marker = Path.Combine(appDir, "windhawk-path.txt");
+        string root = Path.Combine(appDir, "Windhawk");
+        if (File.Exists(marker))
+        {
+            root = File.ReadAllText(marker).Trim().Trim('\uFEFF', '"');
+            if (root.Equals("disabled", StringComparison.OrdinalIgnoreCase)) return null;
+            if (root.Length < 3 || !char.IsLetter(root[0]) || root[1] != ':' ||
+                (root[2] != '\\' && root[2] != '/')) return null;
+            root = Path.GetFullPath(root);
+        }
+        else if (!File.Exists(Path.Combine(root, "windhawk.exe")))
+        {
+            root = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Windhawk");
+            if (!File.Exists(Path.Combine(root, "windhawk.exe")))
+            {
+                string sysRoot = FindSystemWindhawkRoot();
+                if (sysRoot == null) return null;
+                root = sysRoot;
+            }
+        }
+
+        if (!File.Exists(Path.Combine(root, "windhawk.exe"))) return null;
+        string config = Path.Combine(root, "windhawk.ini");
+        if (!File.Exists(config))
+        {
+            string legacy = Path.Combine(root, @"AppData\Engine");
+            if (!Directory.Exists(legacy)) return null;
+            engine = legacy;
+            return root;
+        }
+
+        var storage = ReadStorage(config);
+        string value;
+        if (!storage.TryGetValue("Portable", out value) || value != "1") return root;
+        string dataDir = storage.TryGetValue("AppDataPath", out value) ? value : "AppData";
+        string portableEngine = Path.Combine(StoragePath(root, dataDir), "Engine");
+        if (storage.TryGetValue("EnginePath", out value))
+        {
+            string engineDir = StoragePath(root, value);
+            string engineConfig = Path.Combine(engineDir, "engine.ini");
+            if (File.Exists(engineConfig))
+            {
+                var engineStorage = ReadStorage(engineConfig);
+                if (engineStorage.TryGetValue("Portable", out value) && value != "1") return root;
+                if (engineStorage.TryGetValue("AppDataPath", out value))
+                    portableEngine = StoragePath(engineDir, value);
+            }
+        }
+        engine = portableEngine;
+        return root;
+    }
+
     public LumenTaskbarGlass(Dispatcher dispatcher, LumenSettings settings)
     {
         _settings = settings;
         _currentPid = (uint)Process.GetCurrentProcess().Id;
-        string bundledRoot = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Windhawk");
-        string bundledEngine = Path.Combine(bundledRoot, @"AppData\Engine");
-        string windhawkRoot;
-        string engineDir;
-        if (Directory.Exists(bundledEngine))
+        try
         {
-            windhawkRoot = bundledRoot;
-            engineDir = bundledEngine;
+            string engineDir;
+            string root = ResolveWindhawkRoot(AppDomain.CurrentDomain.BaseDirectory, out engineDir);
+            if (root != null) _windhawkExe = Path.Combine(root, "windhawk.exe");
+            if (engineDir != null)
+            {
+                string modsDir = Path.Combine(engineDir, "Mods");
+                _engineIni = Path.Combine(engineDir, "settings.ini");
+                _taskbarIni = Path.Combine(modsDir, "windows-11-taskbar-styler.ini");
+                _notifIni = Path.Combine(modsDir, "windows-11-notification-center-styler.ini");
+            }
         }
-        else
+        catch (Exception ex)
         {
-            windhawkRoot = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                "Windhawk");
-            engineDir = Path.Combine(windhawkRoot, @"AppData\Engine");
+            Trace.WriteLine(ex);
         }
-        _windhawkExe = Path.Combine(windhawkRoot, "windhawk.exe");
-        string modsDir = Path.Combine(engineDir, "Mods");
-        _engineIni = Path.Combine(engineDir, "settings.ini");
-        _taskbarIni = Path.Combine(modsDir, "windows-11-taskbar-styler.ini");
-        _notifIni = Path.Combine(modsDir, "windows-11-notification-center-styler.ini");
 
         _timer = new DispatcherTimer(DispatcherPriority.Background, dispatcher)
         {
@@ -181,6 +318,11 @@ public class LumenTaskbarGlass : IDisposable
         if (!_settings.DynamicTaskbarGlass || !File.Exists(_windhawkExe))
         {
             _timer.Stop();
+            return;
+        }
+        if (_engineIni == null)
+        {
+            EnsureWindhawkRunning();
             return;
         }
         if (_timer.IsEnabled || (!File.Exists(_taskbarIni) && !File.Exists(_notifIni))) return;
