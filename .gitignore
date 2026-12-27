@@ -20,6 +20,7 @@
 !/outputs/Lumen/source/
 /outputs/Lumen/source/*
 !/outputs/Lumen/source/*.cs
+!/outputs/Lumen/source/app.manifest
 !/outputs/Lumen/source/Lumen.ico
 !/outputs/Lumen/source/build.ps1
 !/work/

@@ -7,7 +7,7 @@ New-Item -ItemType Directory -Path $source | Out-Null
 Push-Location $source
 try {
     $project = Join-Path $PSScriptRoot 'outputs\Lumen\source'
-    Copy-Item "$project\*.cs","$project\Lumen.ico","$project\build.ps1" $source
+    Copy-Item "$project\*.cs","$project\app.manifest","$project\Lumen.ico","$project\build.ps1" $source
     & .\build.ps1
     if ($LASTEXITCODE) { throw 'Compilation failed' }
     New-Item -ItemType Directory -Force -Path $output | Out-Null

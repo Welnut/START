@@ -108,6 +108,17 @@ public class LumenTaskbarGlass : IDisposable
 
     private readonly LumenSettings _settings;
     private readonly DispatcherTimer _timer;
+    private readonly WindowEventCallback _windowEvent;
+    private readonly List<IntPtr> _eventHooks = new List<IntPtr>();
+    private static readonly TimeSpan FastCheck = TimeSpan.FromMilliseconds(250);
+    private static readonly TimeSpan IdleCheck = TimeSpan.FromSeconds(4);
+    private delegate void WindowEventCallback(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time);
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetWinEventHook(uint first, uint last, IntPtr module, WindowEventCallback callback, uint pid, uint thread, uint flags);
+    [DllImport("user32.dll")]
+    private static extern bool UnhookWinEvent(IntPtr hook);
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
     private readonly string _taskbarIni;
     private readonly string _notifIni;
     private readonly string _engineIni;
@@ -286,9 +297,45 @@ public class LumenTaskbarGlass : IDisposable
         {
             Interval = TimeSpan.FromMilliseconds(300)
         };
-        _timer.Tick += delegate { Poll(false); };
+        _windowEvent = WindowChanged;
+        _timer.Tick += delegate
+        {
+            if (_eventHooks.Count != 0 && _timer.Interval != IdleCheck) _timer.Interval = IdleCheck;
+            Poll(false);
+        };
 
         ApplyEnabledState();
+    }
+
+    // Out-of-context events arrive on the registering WPF thread. Keep the
+    // first deadline during resize bursts so dragging cannot starve updates.
+    private void WindowChanged(IntPtr hook, uint kind, IntPtr hwnd, int obj, int child, uint thread, uint time)
+    {
+        if (_disposed || obj != 0 || child != 0 || hwnd == IntPtr.Zero ||
+            !_timer.IsEnabled || _timer.Interval == FastCheck) return;
+        if (kind >= 0x8000)
+        {
+            IntPtr root = GetAncestor(hwnd, 2);
+            // A closing top-level window may already be gone at delivery.
+            if (root != hwnd && !(kind == 0x8003 && root == IntPtr.Zero)) return;
+        }
+        _timer.Interval = FastCheck;
+    }
+
+    private bool Watch(uint first, uint last)
+    {
+        const uint skipOwnProcess = 2;
+        IntPtr hook = SetWinEventHook(first, last, IntPtr.Zero, _windowEvent, 0, 0, skipOwnProcess);
+        if (hook == IntPtr.Zero) return false;
+        _eventHooks.Add(hook);
+        return true;
+    }
+
+    private void StopWatching()
+    {
+        _timer.Stop();
+        foreach (IntPtr hook in _eventHooks) UnhookWinEvent(hook);
+        _eventHooks.Clear();
     }
 
     private void EnsureWindhawkRunning()
@@ -317,7 +364,7 @@ public class LumenTaskbarGlass : IDisposable
         if (_disposed) return;
         if (!_settings.DynamicTaskbarGlass || !File.Exists(_windhawkExe))
         {
-            _timer.Stop();
+            StopWatching();
             return;
         }
         if (_engineIni == null)
@@ -329,6 +376,15 @@ public class LumenTaskbarGlass : IDisposable
         EnsureWindhawkRunning();
         _lastPrimaryMax = _lastSecondaryMax = null;
         _nextCheck = DateTime.MinValue;
+        // Foreground, minimize/restore, show/hide, location and desktop cloaking.
+        if (Watch(3, 3) && Watch(0x16, 0x17) && Watch(0x8002, 0x8003) &&
+            Watch(0x800B, 0x800B) && Watch(0x8017, 0x8018))
+            _timer.Interval = IdleCheck;
+        else
+        {
+            StopWatching();
+            _timer.Interval = TimeSpan.FromMilliseconds(300);
+        }
         _timer.Start();
         Poll(true);
     }
@@ -340,7 +396,7 @@ public class LumenTaskbarGlass : IDisposable
         {
             if (!File.Exists(_windhawkExe))
             {
-                _timer.Stop();
+                StopWatching();
                 return;
             }
             _pendingNotification |= updateNotif;
@@ -357,7 +413,7 @@ public class LumenTaskbarGlass : IDisposable
             }
             if (!File.Exists(_taskbarIni))
             {
-                _timer.Stop();
+                StopWatching();
                 return;
             }
             bool pMax, sMax;
@@ -934,6 +990,6 @@ public class LumenTaskbarGlass : IDisposable
     {
         if (_disposed) return;
         _disposed = true;
-        if (_timer != null) _timer.Stop();
+        if (_timer != null) StopWatching();
     }
 }

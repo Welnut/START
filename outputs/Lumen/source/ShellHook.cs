@@ -525,6 +525,8 @@ public class LumenShellIntegration : IDisposable
     private readonly uint _wmTaskbarCreated;
 
     private volatile RECT[] _taskbarOccupied = new RECT[0];
+    private volatile RECT[] _taskbarBounds = new RECT[0];
+    private const int CacheCheckPeriod = 2500;
     private System.Threading.Timer _taskbarCacheTimer;
     private int _refreshingCache;
 
@@ -725,11 +727,8 @@ public class LumenShellIntegration : IDisposable
         else if (_wmTaskbarCreated != 0 && (uint)msg == _wmTaskbarCreated)
         {
             _taskbarOccupied = new RECT[0];
-            ThreadPool.QueueUserWorkItem(delegate
-            {
-                Thread.Sleep(450);
-                if (!_disposed) RefreshTaskbarCache();
-            });
+            if (!_disposed && _settings.HookTaskbarContextMenu && _taskbarCacheTimer != null)
+                _taskbarCacheTimer.Change(450, CacheCheckPeriod);
         }
         return IntPtr.Zero;
     }
@@ -744,11 +743,11 @@ public class LumenShellIntegration : IDisposable
         {
             if (_taskbarCacheTimer == null)
             {
-                _taskbarCacheTimer = new System.Threading.Timer(delegate { RefreshTaskbarCache(); }, null, 0, 2500);
+                _taskbarCacheTimer = new System.Threading.Timer(CheckTaskbarCache, null, 0, CacheCheckPeriod);
             }
             else
             {
-                _taskbarCacheTimer.Change(0, 2500);
+                _taskbarCacheTimer.Change(0, CacheCheckPeriod);
             }
         }
         else if (_taskbarCacheTimer != null)
@@ -1158,13 +1157,34 @@ public class LumenShellIntegration : IDisposable
             return CallNextHookEx(_kbdHook, nCode, wParam, lParam);
         }
 
+        private int _lastProximityCheck;
+        private void CheckTaskbarApproach(IntPtr data)
+        {
+            // MSLLHOOKSTRUCT starts with the physical POINT. No UIA or window calls on this thread.
+            if (unchecked((uint)(_lastMouse - _lastProximityCheck)) < 80u) return;
+            _lastProximityCheck = _lastMouse;
+            if (Stopwatch.GetTimestamp() - Interlocked.Read(ref _owner._cacheTimestamp) < 2L * Stopwatch.Frequency) return;
+            int x = Marshal.ReadInt32(data);
+            int y = Marshal.ReadInt32(data, 4);
+            foreach (RECT bar in _owner._taskbarBounds)
+            {
+                if (x < bar.L - 160 || x >= bar.R + 160 || y < bar.T - 160 || y >= bar.B + 160) continue;
+                _owner.QueueNearbyRefresh();
+                return;
+            }
+        }
+
         private IntPtr MouseHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
         {
             _lastMouse = Environment.TickCount;
             if (Active && nCode >= 0)
             {
                 int msg = wParam.ToInt32();
-                if (msg == WM_LBUTTONDOWN)
+                if (msg == 0x0200 && _input.Context) // WM_MOUSEMOVE
+                {
+                    CheckTaskbarApproach(lParam);
+                }
+                else if (msg == WM_LBUTTONDOWN)
                 {
                     _swallowStartUp = false;
                     if (_winDown) _winCombo = true;
@@ -1239,6 +1259,46 @@ public class LumenShellIntegration : IDisposable
         public void Dispose(){if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
     }
 
+    private void CheckTaskbarCache(object state)
+    {
+        if (_disposed) return;
+        long age = Stopwatch.GetTimestamp() - Interlocked.Read(ref _cacheTimestamp);
+        if (_taskbarOccupied.Length != 0 && age < 6L * Stopwatch.Frequency)
+        {
+            if (age < Stopwatch.Frequency) return;
+            POINT pt;
+            using (PhysicalPixels.Enter())
+            {
+                if (!GetCursorPos(out pt)) return;
+            }
+            bool nearby = false;
+            foreach (RECT bar in _taskbarBounds)
+                if (pt.X >= bar.L - 160 && pt.X < bar.R + 160 && pt.Y >= bar.T - 160 && pt.Y < bar.B + 160)
+                    nearby = true;
+            if (!nearby) return;
+        }
+        RefreshTaskbarCache();
+    }
+
+    private long _lastNearbyRequest;
+    private int _nearbyQueued;
+    private void QueueNearbyRefresh()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (now - Interlocked.Read(ref _lastNearbyRequest) < 2L * Stopwatch.Frequency ||
+            Interlocked.Exchange(ref _nearbyQueued, 1) != 0) return;
+        Interlocked.Exchange(ref _lastNearbyRequest, now);
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                if (!_disposed && _requested != null && _requested.Context)
+                    RefreshTaskbarCache();
+            }
+            finally { Interlocked.Exchange(ref _nearbyQueued, 0); }
+        });
+    }
+
     public void RefreshTaskbarCache()
     {
         if (_disposed) return;
@@ -1248,17 +1308,19 @@ public class LumenShellIntegration : IDisposable
         {
             using(PhysicalPixels.Enter()){
             var rects = new List<RECT>();
+            var bounds = new List<RECT>();
             IntPtr primary = FindWindow("Shell_TrayWnd", null);
-            if (primary == IntPtr.Zero || !CollectTaskbarRects(primary, rects)) return;
+            if (primary == IntPtr.Zero || !CollectTaskbarRects(primary, rects, bounds)) return;
 
             IntPtr sec = IntPtr.Zero;
             while ((sec = FindWindowEx(IntPtr.Zero, sec, "Shell_SecondaryTrayWnd", null)) != IntPtr.Zero)
             {
-                if (!CollectTaskbarRects(sec, rects)) return;
+                if (!CollectTaskbarRects(sec, rects, bounds)) return;
             }
 
+            _taskbarBounds = bounds.ToArray();
             _taskbarOccupied = rects.ToArray();
-            _cacheTimestamp = Stopwatch.GetTimestamp();
+            Interlocked.Exchange(ref _cacheTimestamp, Stopwatch.GetTimestamp());
             complete = true;
             }
         }
@@ -1272,10 +1334,11 @@ public class LumenShellIntegration : IDisposable
 
     private long _cacheTimestamp;
 
-    private static bool CollectTaskbarRects(IntPtr trayHwnd, List<RECT> rects)
+    private static bool CollectTaskbarRects(IntPtr trayHwnd, List<RECT> rects, List<RECT> bounds)
     {
         RECT trayRect;
         if (!GetWindowRect(trayHwnd, out trayRect)) return false;
+        bounds.Add(trayRect);
         int before = rects.Count;
         int trayW = trayRect.R - trayRect.L;
 
@@ -1344,7 +1407,11 @@ public class LumenShellIntegration : IDisposable
         if (notify != IntPtr.Zero && GetWindowRect(notify, out nr) && PointInRect(pt, nr)) return false;
 
         RECT[] occ = _taskbarOccupied;
-        if (occ.Length == 0 || Stopwatch.GetTimestamp() - Interlocked.Read(ref _cacheTimestamp) > 8L * Stopwatch.Frequency) return false;
+        if (occ.Length == 0 || Stopwatch.GetTimestamp() - Interlocked.Read(ref _cacheTimestamp) > 3L * Stopwatch.Frequency)
+        {
+            QueueNearbyRefresh();
+            return false;
+        }
         for (int i = 0; i < occ.Length; i++)
         {
             if (PointInRect(pt, occ[i])) return false;

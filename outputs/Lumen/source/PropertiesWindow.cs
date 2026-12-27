@@ -1038,22 +1038,26 @@ public class PropertiesWindow : Window, System.Windows.Forms.IWin32Window
         saveGlass.Stop();
         _settings.Save(_root);
     }
-    private Slider GlassRow(string title,int start,int initial,Action<int> set,Action refresh)
+    private void GlassRow(string title,int start,int initial,Action<int> set,Action refresh)
+    {
+        AddSliderRow(title,start,start+200,start+100,initial,"%",set,refresh);
+    }
+
+    private void AddSliderRow(string title,int start,int end,int reset,int initial,string suffix,Action<int> set,Action refresh)
     {
         var row=new StackPanel{Orientation=Orientation.Horizontal};
-        var label=Txt(initial+"%",12,Accent,true);
+        var label=Txt(initial+suffix,12,Accent,true);
         label.Width=48;
         label.TextAlignment=TextAlignment.Center;
-        var bar=new Slider{Style=LiquidTheme.GlassSliderStyle(),Minimum=start,Maximum=start+200,Value=initial,Width=170,IsSnapToTickEnabled=true,TickFrequency=1,IsMoveToPointEnabled=true,VerticalAlignment=VerticalAlignment.Center};
+        var bar=new Slider{Style=LiquidTheme.GlassSliderStyle(),Minimum=start,Maximum=end,Value=initial,Width=170,IsSnapToTickEnabled=true,TickFrequency=1,IsMoveToPointEnabled=true,VerticalAlignment=VerticalAlignment.Center};
         bar.ValueChanged+=delegate{
             int v=(int)Math.Round(bar.Value);
-            label.Text=v+"%";
+            label.Text=v+suffix;
             set(v);refresh();
         };
         row.Children.Add(bar);row.Children.Add(label);
-        row.Children.Add(MakeButton("重置",delegate{bar.Value=start+100;},false,false));
+        row.Children.Add(MakeButton("重置",delegate{bar.Value=reset;},false,false));
         _content.Children.Add(MakeCard(title,null,row));
-        return bar;
     }
 
     private void BuildAppearancePage()
@@ -1065,6 +1069,7 @@ public class PropertiesWindow : Window, System.Windows.Forms.IWin32Window
         _content.Children.Add(sample);
         Action render=delegate{
             GlassInk.Apply(_settings);
+            ((TextBlock)sample.Child).FontSize=_settings.GroupTitleFontSize;
             Lumen.Tune(_settings,edge,surface);
             _windowTint.Color=Lumen.GlassColor(_settings);
             if(PreviewGlass!=null)PreviewGlass();
@@ -1079,6 +1084,8 @@ public class PropertiesWindow : Window, System.Windows.Forms.IWin32Window
         var textModes=MakePillSelector(new[]{"随底色","深色","浅色"},new[]{"Auto","Dark","Light"},_settings.TextMode,
             delegate(string mode){_settings.TextMode=mode;refresh();});
         _content.Children.Add(MakeCard("文字颜色","白色背景选深色，深色背景选浅色。",textModes));
+        AddSliderRow("分组标题字号", LumenSettings.MinGroupTitleFontSize, LumenSettings.MaxGroupTitleFontSize,
+            LumenSettings.DefaultGroupTitleFontSize, _settings.GroupTitleFontSize, "", v=>_settings.GroupTitleFontSize=v, refresh);
         AddToggleCard("保持开始菜单打开","调节时可拖开属性窗口。按 Win 键可手动收起。",_settings.KeepMenuOpen,delegate(bool v){_settings.KeepMenuOpen=v;});
         var palette=new StackPanel{Orientation=Orientation.Horizontal};
         var hex=new TextBox{Text=_settings.GlassBase,Width=79,FontFamily=new FontFamily("Consolas"),FontSize=13,Foreground=Brushes.White,CaretBrush=Brushes.White,Background=B("#AA10151E"),BorderBrush=B("#50FFFFFF"),Padding=new Thickness(6,4,2,4),VerticalContentAlignment=VerticalAlignment.Center,Margin=new Thickness(4,0,6,0)};

@@ -13,6 +13,13 @@ class VerifyIntegration
         Console.WriteLine("PASS: " + msg);
     }
 
+    static bool HasFoldArrow(DependencyObject node)
+    {
+        var label = node as TextBlock;
+        if (label != null) return label.Text == "\uE70D";
+        return LogicalTreeHelper.GetChildren(node).OfType<DependencyObject>().Any(HasFoldArrow);
+    }
+
     static string[] MenuLabels(ContextMenu m)
     {
         return m.Items.OfType<MenuItem>().Select(i => (string)i.Header).ToArray();
@@ -109,6 +116,8 @@ class VerifyIntegration
             Check(s.InterceptWinKey && s.InterceptStartButton && s.ResidentInTray, "Default EP-style takeover & tray flags enabled");
 
             // 2. Settings XML roundtrip
+            Check(s.GroupTitleFontSize == 13, "Legacy settings retain the original group title size");
+            s.GroupTitleFontSize = 18;
             s.Transparency = 73;
             s.ShowTopOpacity = true;
             s.ShowFooterHints = true;
@@ -123,6 +132,7 @@ class VerifyIntegration
             s.Save(tempDir);
 
             var s2 = LumenSettings.Load(tempDir);
+            Check(s2.GroupTitleFontSize == 18, "Group title size survives restart");
             Check(s2.Transparency == 73, "Roundtrip Transparency == 73");
             Check(s2.ShowTopOpacity && s2.ShowFooterHints && s2.ShowTrayIcon, "Roundtrip ShowTopOpacity, ShowFooterHints & ShowTrayIcon");
             Check(s2.WindowPosition == "FollowStart", "Roundtrip WindowPosition == FollowStart");
@@ -319,12 +329,66 @@ class VerifyIntegration
                 capTiles.Add(ct);
                 win.pins.Add(ct);
             }
+            const System.Reflection.BindingFlags cardFlags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var cardMap = (System.Collections.Generic.IDictionary<string, Border>)typeof(Lumen).GetField("cards", cardFlags).GetValue(win);
+            foreach (int rowCount in new[] { 1, 2 })
+            {
+                win.ResizeGroup(capGrpId, 1, rowCount);
+                var savedCard = Lumen.ReadLayout(tempPins).Elements("group").Single(g => (string)g.Attribute("name") == capGrpId);
+                Check((int)savedCard.Attribute("cols") == 1 && (int)savedCard.Attribute("rows") == rowCount,
+                      "Persist compact group 1x" + rowCount);
+                Check(win.VisibleCapacity(capGrpId) == rowCount && HasFoldArrow(cardMap[capGrpId]),
+                      "Overflow shows fold arrow at 1x" + rowCount);
+            }
             win.ResizeGroup(capGrpId, 5, 2);
             Check(win.VisibleCapacity(capGrpId) == 10, "VisibleCapacity at 5x2 is 10 (items > 10 fold): got " + win.VisibleCapacity(capGrpId));
             win.ResizeGroup(capGrpId, 5, 3);
+            Check(!HasFoldArrow(cardMap[capGrpId]), "Hide fold arrow when all 13 items fit");
             Check(win.VisibleCapacity(capGrpId) == 15, "VisibleCapacity at 5x3 expands to 15 (all 13 fit, no fold): got " + win.VisibleCapacity(capGrpId));
             win.ResizeGroup(capGrpId, 5, 2);
             Check(win.VisibleCapacity(capGrpId) == 10, "VisibleCapacity back at 5x2 returns to 10: got " + win.VisibleCapacity(capGrpId));
+            var stage = (Grid)typeof(Lumen).GetField("stage", cardFlags).GetValue(win);
+            win.ResizeGroup(capGrpId, 2, 2);
+            string neighbor = win.CreateGroup("Preview", 2, 2, capGrpId);
+            Action arrangeBoard = delegate {
+                stage.Measure(new Size(1080,634));
+                stage.Arrange(new Rect(0,0,1080,634));
+                stage.UpdateLayout();
+            };
+            arrangeBoard();
+            foreach(int cols in new[]{3,4,1,2}){
+                var preview = win.ResizePreview(neighbor,cols,1);
+                win.ResizeGroup(neighbor,cols,1);
+                arrangeBoard();
+                var card = cardMap[neighbor];
+                var actual = card.TranslatePoint(new Point(),stage);
+                Check((actual-preview.TopLeft).Length < 2 && Math.Abs(card.ActualWidth-preview.Width)<1 &&
+                      Math.Abs(card.ActualHeight-preview.Height)<1,"Preview matches resized card at "+cols+" columns "+preview+" actual "+actual+" "+card.RenderSize);
+            }
+            var widths = Enumerable.Range(1,5).Select(c=>win.ResizePreview(neighbor,c,1).Width).ToArray();
+            Check(Lumen.NearestColumn(widths, widths[0]+78)==2, "Single to paired column snap uses actual widths");
+            var type = typeof(Lumen);
+            type.GetMethod("Guide",cardFlags).Invoke(win,new object[]{900d,550d,146d,383d,"3 x 9"});
+            stage.Measure(new Size(double.PositiveInfinity,double.PositiveInfinity));
+            Check(stage.DesiredSize.Height==634,"Offscreen guide does not scale the menu");
+            type.GetMethod("ClearGuide",cardFlags).Invoke(win,null);
+            win.ResizeGroup(capGrpId,1,1);
+            win.LoadGroups();
+            Check(win.VisibleCapacity(capGrpId)==1,"Reload single cell group");
+            var toggleGroup = type.GetMethod("Toggle",cardFlags);
+            var activeGroup = type.GetField("active",cardFlags);
+            toggleGroup.Invoke(win,new object[]{capGrpId});
+            Check((string)activeGroup.GetValue(win)==capGrpId,"Expand overflowing single cell group");
+            toggleGroup.Invoke(win,new object[]{capGrpId});
+            Check(activeGroup.GetValue(win)==null,"Collapse single cell group");
+            type.GetMethod("StartGroupRename",cardFlags).Invoke(win,new object[]{capGrpId});
+            arrangeBoard();
+            var editor=(TextBox)type.GetField("editing",cardFlags).GetValue(win);
+            Check(editor!=null && editor.ActualWidth>=30,"Single column rename editor has usable width");
+            editor.RaiseEvent(new System.Windows.Input.KeyboardFocusChangedEventArgs(
+                System.Windows.Input.Keyboard.PrimaryDevice,0,editor,null){RoutedEvent=System.Windows.Input.Keyboard.LostKeyboardFocusEvent});
+            Check(type.GetField("editing",cardFlags).GetValue(win)==null && HasFoldArrow(cardMap[capGrpId]),"Finish compact group rename");
+            win.DeleteGroup(neighbor,false);
             foreach (var ct in capTiles) win.pins.Remove(ct);
             win.DeleteGroup(capGrpId, false);
 
@@ -680,6 +744,11 @@ class VerifyIntegration
             if(secondary!=null)
                 Check(System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(win).Handle).DeviceName==secondary.DeviceName &&
                       !win.ShowActivated && !win.Topmost,"Test launcher on secondary display without activation");
+            var menuDpi=System.Windows.Media.VisualTreeHelper.GetDpi(win);
+            Console.WriteLine("Menu DPI " + menuDpi.PixelsPerInchX + " left " + win.Left + " top " + win.Top);
+            var area=System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(win).Handle).WorkingArea;
+            Check(win.Left*menuDpi.DpiScaleX>=area.Left-1 && (win.Left+win.Width)*menuDpi.DpiScaleX<=area.Right+1,
+                  "Menu fits destination monitor at its current DPI");
             Check(win.LastStaggerCount >= 20, "Staggered open items prepared (incl. left rows): " + win.LastStaggerCount);
             win.HideStartWindow(false);
             win.ShowStartWindow(null);

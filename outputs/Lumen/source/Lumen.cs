@@ -18,11 +18,12 @@ using System.Threading;
 using Path=System.IO.Path;
 using Brush=System.Windows.Media.Brush;
 
+[assembly: System.Runtime.Versioning.TargetFramework(".NETFramework,Version=v4.8")]
 [assembly: System.Reflection.AssemblyTitle("START")]
 [assembly: System.Reflection.AssemblyProduct("START")]
 [assembly: System.Reflection.AssemblyDescription("START")]
-[assembly: System.Reflection.AssemblyVersion("1.0.3.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.3.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
 
 public class Tile {
  public string Group,Name,Target,Icon,ImportedId;
@@ -83,8 +84,40 @@ class Lumen : Window {
 
  internal string file=Path.Combine(root,"pins.xml");
  internal List<Tile> pins=new List<Tile>(),apps=new List<Tile>();
- Dictionary<string,ImageSource> cache=new Dictionary<string,ImageSource>(StringComparer.OrdinalIgnoreCase);
- Dictionary<string,List<Image>> waiting=new Dictionary<string,List<Image>>();
+ sealed class IconCache {
+  sealed class Entry {
+   public ImageSource Image;
+   public long Bytes,LastUse;
+  }
+  const long Budget=24L*1024*1024;
+  readonly Dictionary<string,Entry> entries=new Dictionary<string,Entry>(StringComparer.OrdinalIgnoreCase);
+  long bytes,clock;
+  public bool TryGetValue(string key,out ImageSource image){
+   Entry entry;
+   if(!entries.TryGetValue(key,out entry)){image=null;return false;}
+   entry.LastUse=++clock;
+   image=entry.Image;
+   return true;
+  }
+  public void Add(string key,ImageSource image){
+   var bitmap=image as System.Windows.Media.Imaging.BitmapSource;
+   long size=bitmap==null?0:(long)bitmap.PixelWidth*bitmap.PixelHeight*Math.Max(4,(bitmap.Format.BitsPerPixel+7)/8);
+   if(size>Budget)return;
+   while(entries.Count>=350||bytes+size>Budget){
+    string oldest=null;
+    long stamp=long.MaxValue;
+    foreach(var pair in entries){
+     if(pair.Value.LastUse<stamp){oldest=pair.Key;stamp=pair.Value.LastUse;}
+    }
+    bytes-=entries[oldest].Bytes;
+    entries.Remove(oldest);
+   }
+   entries.Add(key,new Entry{Image=image,Bytes=size,LastUse=++clock});
+   bytes+=size;
+  }
+ }
+ IconCache cache=new IconCache();
+ Dictionary<string,List<Image>> waiting=new Dictionary<string,List<Image>>(StringComparer.OrdinalIgnoreCase);
  Queue<Action> queue=new Queue<Action>();
  bool busy;
  Grid main=new Grid(),body=new Grid();
@@ -135,6 +168,8 @@ class Lumen : Window {
  IntPtr windowHandle=IntPtr.Zero;
  string lastCloudHash="";
  DispatcherTimer cloudSyncTimer;
+ DispatcherTimer pinChangeTimer;
+ static readonly string nativeLayoutPath=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\start2.bin");
  double targetLeft,targetTop;
  bool isHiding;
  bool glassApplied;
@@ -433,6 +468,7 @@ class Lumen : Window {
    if(cache.TryGetValue(key,out val)){im.Source=val;if(val!=null&&!pic)g.Children[0].Visibility=Visibility.Hidden;return;}
    if(waiting.ContainsKey(key)){waiting[key].Add(im);return;}
    waiting[key]=new List<Image>{im};
+   var requestCache=cache;
    queue.Enqueue(delegate{
     ImageSource img=null;try{
      if(pic)img=Icons.Load(t.Target,t.Icon,520);
@@ -448,7 +484,8 @@ class Lumen : Window {
      }
     }catch{}
     Dispatcher.BeginInvoke(new Action(delegate{
-     if(cache.Count>350)cache.Clear();cache[key]=img;
+     if(requestCache!=cache){busy=false;Next();return;}
+     cache.Add(key,img);
      if(waiting.ContainsKey(key)){
       foreach(var item in waiting[key]){item.Source=img;if(img!=null&&!pic)((Grid)item.Parent).Children[0].Visibility=Visibility.Hidden;}
       waiting.Remove(key);
@@ -1260,7 +1297,8 @@ class Lumen : Window {
   el.SetValue(prop,end);el.BeginAnimation(prop,anim);
  }
  void Toggle(string name){
-  if(IsRecent(name)||pins.Count(t=>t.Group==name)<=VisibleCapacity(name))return;string old=active;active=old==name?null:name;
+  if(!folds.ContainsKey(name))return;
+  string old=active;active=old==name?null:name;
   if(old!=null)folds[old](false);
   if(active!=null)folds[active](true);
  }
@@ -1270,12 +1308,12 @@ class Lumen : Window {
   var data=isRecent
    ?RecentApps().Select(r=>new Tile(RecentGroupKey,Label(r),r.Target,r.Icon)).ToList()
    :pins.Where(t=>t.Group==name).ToList();
-  bool expanded=!isRecent&&active==name;
+  bool expanded=active==name;
   var stack=new StackPanel();
-  int cols=spans[name],rows=isRecent?1:Rows(name),width=Pitch,step=Step,size=27;
-  int cap=isRecent?5:cols*rows;
-  bool canFold=!isRecent&&data.Count>cap;
-  var icons=new WrapPanel{Width=cols*Pitch,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Top};
+  int cols=spans[name],rows=Rows(name),width=cols==1?40:Pitch,step=Step,size=27;
+  int cap=VisibleCapacity(name);
+  bool canFold=data.Count>cap;
+  var icons=new WrapPanel{Width=cols*width,HorizontalAlignment=HorizontalAlignment.Center,VerticalAlignment=VerticalAlignment.Top};
   var hidden=new List<Border>();int index=0;
   foreach(var t in data){
    var content=new StackPanel();
@@ -1284,24 +1322,31 @@ class Lumen : Window {
    var tile=Box(content,"#01FFFFFF",9);tile.Width=width;Tip(tile,t.Name);
    Hover(tile);Drag(tile,t,isRecent);
    if(!isRecent)DropZone(tile,name,t);
-   if(!isRecent&&index++>=cap){hidden.Add(tile);tile.Opacity=expanded?1:0;tile.IsHitTestVisible=expanded;}
+   if(index++>=cap){hidden.Add(tile);tile.Opacity=expanded?1:0;tile.IsHitTestVisible=expanded;}
    icons.Children.Add(tile);
   }
-  double normal=step*rows,full=isRecent?normal:step*Math.Max(rows,(data.Count+cols-1)/cols);
+  double normal=step*rows,full=step*Math.Max(rows,(data.Count+cols-1)/cols);
   var sleeve=Box(icons,"#00FFFFFF",0);sleeve.ClipToBounds=true;sleeve.Height=expanded?full:normal;stack.Children.Add(sleeve);
-  var meta=Columns(0,canFold?20:1);meta.Height=24;var right=Row();right.HorizontalAlignment=HorizontalAlignment.Center;var arrow=Txt("\uE70D",10,muted);arrow.FontFamily=new FontFamily("Segoe Fluent Icons");arrow.Margin=new Thickness(0,0,1,0);
+  var meta=Columns(0,canFold?20:1);meta.Height=28;var right=Row();right.HorizontalAlignment=HorizontalAlignment.Center;var arrow=Txt("\uE70D",10,muted);arrow.FontFamily=new FontFamily("Segoe Fluent Icons");arrow.Margin=new Thickness(0,0,1,0);
   var turn=new RotateTransform(expanded?180:0);arrow.RenderTransformOrigin=new Point(.5,.5);arrow.RenderTransform=turn;
   if(canFold)right.Children.Add(arrow);At(meta,right,1);stack.Children.Add(meta);
-  var b=Box(stack,"#16FFFFFF",16);int pad=cols==3?1:6;b.Padding=new Thickness(pad,8,pad,7);meta.Margin=new Thickness(11-pad,0,18-pad,0);b.BorderThickness=new Thickness(1);
+  var b=Box(stack,"#16FFFFFF",16);int pad=cols==1?0:cols==2?4:6;b.Padding=new Thickness(pad,8,pad,7);meta.Margin=new Thickness(11-pad,-2,18-pad,-2);b.BorderThickness=new Thickness(1);
+  if(cols==1){
+   meta.Margin=new Thickness(1,-2,1,-2);
+   meta.ColumnDefinitions[1].Width=new GridLength(canFold?38:0);
+   right.HorizontalAlignment=HorizontalAlignment.Left;
+   right.Margin=new Thickness(5,0,0,0);
+   Tip(b,titles[name]);
+  }
   b.Background=surface;FollowLight(b,surface,settings.DynamicGlint);b.BorderBrush=expanded?(Brush)B(blue):Rim();b.Margin=new Thickness(5);b.VerticalAlignment=VerticalAlignment.Top;b.ContextMenu=BuildGroupMenu(name);DropZone(b,name);
-  AttachHandles(name,meta,b);DateTime until=DateTime.MinValue;
+  AttachHandles(name,meta,b,right);DateTime until=DateTime.MinValue;
   b.SizeChanged+=(s,e)=>{
    if(active!=name||DateTime.UtcNow>until||!b.IsLoaded||boardScroll==null)return;
    double top=b.TranslatePoint(new Point(),boardScroll).Y;
    double delta=Math.Min(top-5,top+b.ActualHeight+5-boardScroll.ViewportHeight);
    if(delta>0.5)boardScroll.ScrollToVerticalOffset(boardScroll.VerticalOffset+delta);
   };
-  folds[name]=open=>{
+  if(canFold)folds[name]=open=>{
    int ms=open?235:185;
    until=DateTime.UtcNow.AddMilliseconds(ms+50);
    var rotation=new System.Windows.Media.Animation.DoubleAnimation(turn.Angle,open?180:0,TimeSpan.FromMilliseconds(ms)){EasingFunction=new System.Windows.Media.Animation.CubicEase(),FillBehavior=System.Windows.Media.Animation.FillBehavior.Stop};
@@ -1344,9 +1389,9 @@ class Lumen : Window {
     string rawTitle=(string)g.Attribute("title")??n;
     titles[n]=(IsRecent(n)&&(rawTitle=="常用"||string.IsNullOrEmpty(rawTitle)))?"最近使用":rawTitle;
     lanes[Clamp((int?)g.Attribute("lane")??0,0,2)].Add(n);
-    spans[n]=Clamp((int?)g.Attribute("cols")??((int?)g.Attribute("span")==1?2:5),2,5);
+    spans[n]=Clamp((int?)g.Attribute("cols")??((int?)g.Attribute("span")==1?2:5),1,5);
     int rows=Clamp((int?)g.Attribute("rows")??(int)Math.Round((((int?)g.Attribute("height")??117)-41)/38d),1,9);
-    heights[n]=IsPic(n)?Clamp((int?)g.Attribute("pixels")??(rows==4||rows==5?206:Chrome+Step*rows),79,460):(IsRecent(n)?1:rows);
+    heights[n]=IsPic(n)?Clamp((int?)g.Attribute("pixels")??(rows==4||rows==5?206:Chrome+Step*rows),79,460):rows;
    }
    foreach(var p in pins){
     if(!IsStandalone(p.Group)&&!IsRecent(p.Group)&&!IsPic(p.Group)&&!spans.ContainsKey(p.Group)){
@@ -1515,7 +1560,7 @@ class Lumen : Window {
   if(!string.IsNullOrEmpty(afterGroup))pos=lanes[targetLane].IndexOf(afterGroup);
   if(pos>=0)lanes[targetLane].Insert(pos+1,id);
   else lanes[targetLane].Add(id);
-  spans[id]=Clamp(cols,2,5);
+  spans[id]=Clamp(cols,1,5);
   heights[id]=1;
   titles[id]=t;
   return Save()?id:null;
@@ -1585,31 +1630,40 @@ class Lumen : Window {
  }
  const int Pitch=42,Step=38,Chrome=41;
  static int Clamp(int n,int min,int max){return Math.Min(max,Math.Max(min,n));}
- static double CardWidth(int cols){return cols==2?120:cols==3?130:cols==5?250:cols*Pitch+15;}
- int Required(string name,int cols){if(IsRecent(name))return 1;return Math.Max(1,(Math.Min(10,pins.Count(t=>t.Group==name))+cols-1)/cols);}
- int Rows(string name){if(IsRecent(name))return 1;return Math.Max(Required(name,spans[name]),heights[name]);}
+ static double CardWidth(int cols){return 52*cols-10;}
+ int Rows(string name){return heights[name];}
  internal int VisibleCapacity(string name){
-  if(IsRecent(name))return 5;
   if(IsPic(name)||!spans.ContainsKey(name))return 0;
   return spans[name]*Rows(name);
  }
- void Snap(string name,Vector d,out int c,out int r){
-  c=Clamp(spans[name]+(int)Math.Round(d.X/Pitch,MidpointRounding.AwayFromZero),2,5);
+ internal static int NearestColumn(double[] widths,double target){
+  int best=0;
+  for(int i=1;i<widths.Length;i++){
+   if(Math.Abs(widths[i]-target)<Math.Abs(widths[best]-target))best=i;
+  }
+  return best+1;
+ }
+ void Snap(string name,Vector d,double[] widths,out int c,out int r){
+  c=NearestColumn(widths,widths[spans[name]-1]+d.X);
   if(IsPic(name)){r=PictureSnap(name,heights[name]+d.Y);return;}
-  if(IsRecent(name)){r=1;return;}
-  r=Clamp(Rows(name)+(int)Math.Round(d.Y/Step,MidpointRounding.AwayFromZero),Required(name,c),9);
+
+  r=Clamp(Rows(name)+(int)Math.Round(d.Y/Step,MidpointRounding.AwayFromZero),1,9);
  }
  internal void ResizeGroup(string name,int width,int height){
-  spans[name]=Clamp(width,2,5);heights[name]=IsPic(name)?PictureSnap(name,height):(IsRecent(name)?1:Clamp(height,Required(name,spans[name]),9));Save();
+  if(active==name)active=null;
+  spans[name]=Clamp(width,1,5);
+  heights[name]=IsPic(name)?PictureSnap(name,height):Clamp(height,1,9);
+  Save();
  }
+ readonly Canvas guideLayer=new Canvas{IsHitTestVisible=false,ClipToBounds=true};
  Border guide;
- void ClearGuide(){if(guide!=null){stage.Children.Remove(guide);guide=null;}}
+ void ClearGuide(){if(guide!=null){guideLayer.Children.Remove(guide);guide=null;}}
  void Guide(double x,double y,double w,double h,string msg){
-  if(guide==null){guide=Box(Txt("",12,white,true),"#395BCFFF",14);guide.IsHitTestVisible=false;guide.HorizontalAlignment=HorizontalAlignment.Left;guide.VerticalAlignment=VerticalAlignment.Top;guide.BorderBrush=B("#96BFE9FF");guide.BorderThickness=new Thickness(1);stage.Children.Add(guide);}
-  guide.Background=msg.Length==0?B(blue):B("#52304C6E");guide.Margin=new Thickness(x,y,0,0);guide.Width=w;guide.Height=h;((TextBlock)guide.Child).Text=msg;((TextBlock)guide.Child).HorizontalAlignment=HorizontalAlignment.Center;
+  if(guide==null){guide=Box(Txt("",12,white,true),"#395BCFFF",14);guide.IsHitTestVisible=false;guide.HorizontalAlignment=HorizontalAlignment.Left;guide.VerticalAlignment=VerticalAlignment.Top;guide.BorderBrush=B("#96BFE9FF");guide.BorderThickness=new Thickness(1);guideLayer.Children.Add(guide);}
+  guide.Background=msg.Length==0?B(blue):B("#52304C6E");Canvas.SetLeft(guide,x);Canvas.SetTop(guide,y);guide.Width=w;guide.Height=h;((TextBlock)guide.Child).Text=msg;((TextBlock)guide.Child).HorizontalAlignment=HorizontalAlignment.Center;
  }
  TextBox editing;bool cancelTitle;
- void AttachHandles(string name,Grid meta,Border b){
+ void AttachHandles(string name,Grid meta,Border b,FrameworkElement arrowHost=null){
   Point start=new Point();
   Action<FrameworkElement,Action> attachGroupDrag=(el,onClickOnly)=>{
    bool down=false;
@@ -1625,14 +1679,27 @@ class Lumen : Window {
    meta.Background=Brushes.Transparent;
    meta.Cursor=Cursors.SizeAll;
    bool isRecent=IsRecent(name);
-   var titleText=Txt(titles[name],13,white,true);var handle=Box(titleText,"#01FFFFFF",4);handle.Cursor=isRecent?Cursors.SizeAll:Cursors.IBeam;handle.HorizontalAlignment=HorizontalAlignment.Left;handle.VerticalAlignment=VerticalAlignment.Center;At(meta,handle,0);
+   var titleText=Txt(titles[name],settings.GroupTitleFontSize,white,true);
+   if(spans[name]==1&&meta.ColumnDefinitions[1].Width.Value>0)titleText.Visibility=Visibility.Collapsed;
+   titleText.SetResourceReference(TextBlock.FontSizeProperty,GroupTitleSizeKey);
+   var handle=Box(titleText,"#01FFFFFF",4);handle.Cursor=isRecent?Cursors.SizeAll:Cursors.IBeam;handle.HorizontalAlignment=HorizontalAlignment.Left;handle.VerticalAlignment=VerticalAlignment.Center;At(meta,handle,0);
    Action edit=()=>{
     if(isRecent||editing!=null)return;
-    var input=new TextBox{Text=titles[name],MaxLength=30,FontSize=13,FontWeight=FontWeights.SemiBold,Foreground=GlassInk.For(white),CaretBrush=GlassInk.For(white),SelectionBrush=B("#FF4CB7F3"),Background=B("#38162842"),BorderBrush=B(blue),BorderThickness=new Thickness(0,0,0,1),VerticalContentAlignment=VerticalAlignment.Center};
+    var input=new TextBox{Text=titles[name],MaxLength=30,FontWeight=FontWeights.SemiBold,Foreground=GlassInk.For(white),CaretBrush=GlassInk.For(white),SelectionBrush=B("#FF4CB7F3"),Background=B("#38162842"),BorderBrush=B(blue),BorderThickness=new Thickness(0,0,0,1),VerticalContentAlignment=VerticalAlignment.Center};
+    input.SetResourceReference(Control.FontSizeProperty,GroupTitleSizeKey);
+    var arrowColumn=meta.ColumnDefinitions[1];
+    var previousWidth=arrowColumn.Width;
+    if(spans[name]==1){
+     arrowColumn.Width=new GridLength(0);
+     arrowHost.Visibility=Visibility.Collapsed;
+    }
     TextMenu(input);editing=input;cancelTitle=false;handle.HorizontalAlignment=HorizontalAlignment.Stretch;handle.VerticalAlignment=VerticalAlignment.Stretch;handle.Child=input;
     input.LostKeyboardFocus+=(s,e)=>{
      if(editing!=input)return;editing=null;handle.Child=titleText;
      var v=input.Text.Trim();if(!cancelTitle&&v.Length>0&&v!=titles[name]){string old=titles[name];titles[name]=v;if(Persist())titleText.Text=v;else titles[name]=old;}
+     arrowColumn.Width=previousWidth;
+     arrowHost.Visibility=Visibility.Visible;
+     if(spans[name]==1)Tip(b,titles[name]);
      handle.HorizontalAlignment=HorizontalAlignment.Left;handle.VerticalAlignment=VerticalAlignment.Center;
     };
     input.Focus();input.SelectAll();
@@ -1643,19 +1710,24 @@ class Lumen : Window {
    attachGroupDrag(b,null);
   }
   var corner=new System.Windows.Shapes.Path{Data=Geometry.Parse("M 4 17 Q 15 16 17 4"),Stroke=B(blue),StrokeThickness=2,Opacity=0,IsHitTestVisible=false};
-  var grip=Box(corner,"#01FFFFFF",5);grip.Width=grip.Height=20;grip.Cursor=Cursors.SizeNWSE;grip.HorizontalAlignment=HorizontalAlignment.Right;grip.VerticalAlignment=VerticalAlignment.Bottom;
+  var grip=Box(corner,"#01FFFFFF",5);grip.Width=grip.Height=20;
+  if(spans[name]==1){grip.Width=grip.Height=14;corner.Stretch=Stretch.Uniform;}grip.Cursor=Cursors.SizeNWSE;grip.HorizontalAlignment=HorizontalAlignment.Right;grip.VerticalAlignment=VerticalAlignment.Bottom;
   grip.Margin=new Thickness(0,0,-b.Padding.Right,-b.Padding.Bottom);
   var wrap=new Grid();var original=b.Child;b.Child=null;wrap.Children.Add(original);wrap.Children.Add(grip);b.Child=wrap;
   grip.MouseEnter+=(s,e)=>corner.Opacity=1;grip.MouseLeave+=(s,e)=>corner.Opacity=0;
   int span=0,h=0;bool resizing=false;
-  grip.MouseLeftButtonDown+=(s,e)=>{start=e.GetPosition(stage);resizing=true;span=spans[name];h=Rows(name);grip.CaptureMouse();e.Handled=true;};
+  var widths=new double[5];
+  grip.MouseLeftButtonDown+=(s,e)=>{start=e.GetPosition(stage);resizing=true;span=spans[name];h=Rows(name);
+   for(int i=0;i<widths.Length;i++)widths[i]=ResizePreview(name,i+1,h).Width;
+   grip.CaptureMouse();e.Handled=true;};
   grip.LostMouseCapture+=(s,e)=>{resizing=false;ClearGuide();};
   grip.MouseMove+=(s,e)=>{if(!resizing)return;
-   Snap(name,e.GetPosition(stage)-start,out span,out h);
-   var pos=b.TranslatePoint(new Point(),stage);var host=laneHosts.FirstOrDefault(v=>v!=null&&v.IsAncestorOf(b));
-   double leftX=host!=null?host.TranslatePoint(new Point(5,0),stage).X:pos.X;
-   double x=pos.X+CardWidth(span)>leftX+251?leftX:pos.X;
-   if(IsPic(name))Guide(x,pos.Y,CardWidth(span),h,span+" 列 · 高 "+h);else Guide(x,pos.Y,CardWidth(span),Chrome+Step*h,span+" 列 × "+h+" 行");};
+   Snap(name,e.GetPosition(stage)-start,widths,out span,out h);
+   var rect=ResizePreview(name,span,h);
+   string label=span==1?"1×"+h:span+" 列 × "+h+" 行";
+   if(IsPic(name))label=span==1?h.ToString():span+" 列 · 高 "+h;
+   Guide(rect.X,rect.Y,rect.Width,rect.Height,label);
+  };
   grip.MouseLeftButtonUp+=(s,e)=>{if(!resizing)return;grip.ReleaseMouseCapture();e.Handled=true;if(span!=spans[name]||h!=Rows(name))ResizeGroup(name,span,h);};
  }
  void HookLane(int lane){
@@ -1728,17 +1800,60 @@ class Lumen : Window {
   }
   if(standaloneHint!=null)standaloneHint.Visibility=Visibility.Collapsed;
  }
+ IEnumerable<List<string>> CardRows(int lane,string resizing,int cols){
+  var row=new List<string>();
+  int used=0;
+  foreach(var n in lanes[lane]){
+   int width=n==resizing?cols:spans[n];
+   if(used+width>5){
+    yield return row;
+    row=new List<string>();
+    used=0;
+   }
+   row.Add(n);
+   used+=width;
+  }
+  if(row.Count>0)yield return row;
+ }
+ double RowWidth(List<string> row,string name,string resizing,int cols){
+  int width=name==resizing?cols:spans[name];
+  // Keep the familiar half-width pair when both cards have two columns.
+  if(width==2&&!IsPic(name)&&row.Count<=2&&row.All(n=>(n==resizing?cols:spans[n])<=2))return 120;
+  return CardWidth(width);
+ }
+ internal Rect ResizePreview(string name,int cols,int height){
+  int lane=Array.FindIndex(lanes,l=>l.Contains(name));
+  var origin=columns[lane].TranslatePoint(new Point(5,5),stage);
+  double y=origin.Y;
+  foreach(var row in CardRows(lane,name,cols)){
+   double x=origin.X;
+   foreach(var n in row){
+    double width=RowWidth(row,n,name,cols);
+    if(n==name)return new Rect(x,y,width,IsPic(name)?height:Chrome+Step*height);
+    x+=width+10;
+   }
+   y+=row.Max(n=>cards[n].ActualHeight)+10;
+  }
+  throw new InvalidOperationException("Missing group in resize layout");
+ }
  void Draw(){
   ResetStaggerItems(true);
-  if(active!=null&&(IsRecent(active)||pins.Count(t=>t.Group==active)<=VisibleCapacity(active)))active=null;
+  if(active!=null){
+   int count=IsRecent(active)?RecentApps().Count:pins.Count(t=>t.Group==active);
+   if(count<=VisibleCapacity(active))active=null;
+  }
   folds.Clear();cards.Clear();titleEditors.Clear();foreach(var col in columns)col.Children.Clear();
   foreach(int i in Enumerable.Range(0,3)){
-   StackPanel row=null;int used=0;
-   foreach(var n in lanes[i]){
-    var b=IsPic(n)?PictureCard(n):Card(n);cards[n]=b;
-    b.Width=CardWidth(spans[n]);b.VerticalAlignment=VerticalAlignment.Top;
-    if(row==null||used+spans[n]>5){row=Row();columns[i].Children.Add(row);used=0;}
-    row.Children.Add(b);used+=spans[n];
+   foreach(var names in CardRows(i,null,0)){
+    var row=Row();
+    columns[i].Children.Add(row);
+    foreach(var n in names){
+     var b=IsPic(n)?PictureCard(n):Card(n);
+     cards[n]=b;
+     b.Width=RowWidth(names,n,null,0);
+     b.VerticalAlignment=VerticalAlignment.Top;
+     row.Children.Add(b);
+    }
    }
   }
   DrawStandalone();
@@ -1943,7 +2058,9 @@ class Lumen : Window {
   return foot;
  }
 
+ const string GroupTitleSizeKey="GroupTitleFontSize";
  internal void ApplyAppearance(){
+  Resources[GroupTitleSizeKey]=(double)settings.GroupTitleFontSize;
   GlassInk.Apply(settings);
   Tune(settings,edge,surface);
   int[] strength={0,16,48,12,0,17,0};
@@ -2057,7 +2174,7 @@ class Lumen : Window {
  DateTime retryNative;
  void SyncNative(bool force){
   if(readingNative||DateTime.UtcNow<retryNative)return;
-  string file=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),@"Packages\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\LocalState\start2.bin");
+  string file=nativeLayoutPath;
   if(!File.Exists(file))return;
   string stamp=File.GetLastWriteTimeUtc(file).Ticks.ToString();
   if(!force&&stamp==nativeStamp)return;
@@ -2068,7 +2185,10 @@ class Lumen : Window {
     readingNative=false;
     if(exiting||!settings.SyncWindowsStartPins)return;
     if(ids==null){retryNative=DateTime.UtcNow.AddMinutes(1);return;}
-    if(stamp!=File.GetLastWriteTimeUtc(file).Ticks.ToString())return;
+    if(stamp!=File.GetLastWriteTimeUtc(file).Ticks.ToString()){
+     if(pinChangeTimer!=null)pinChangeTimer.Start();
+     return;
+    }
     try{
      var folder=Directory.CreateDirectory(Path.Combine(root,"native")).FullName;
      bool changed;
@@ -2104,12 +2224,14 @@ class Lumen : Window {
   }catch{return null;}finally{try{File.Delete(path);}catch{}}
  }
 
+ static bool UsesNativePins(){
+  return !SuppressShellHooks&&File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),@"SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartDocked.dll"))&&
+     !object.Equals(Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced","Start_ShowClassicMode",0),1);
+ }
  internal void SyncWindowsPins(bool force){
-
-  if(!SuppressShellHooks&&settings.SyncWindowsStartPins&&File.Exists(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows),@"SystemApps\Microsoft.Windows.StartMenuExperienceHost_cw5n1h2txyewy\StartDocked.dll"))&&
-     !object.Equals(Microsoft.Win32.Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced","Start_ShowClassicMode",0),1)){SyncNative(force);return;}
-
   if(!settings.SyncWindowsStartPins)return;
+  if(UsesNativePins()){SyncNative(force);return;}
+  if(cloudSyncTimer!=null)cloudSyncTimer.Interval=TimeSpan.FromSeconds(2);
   byte[] raw=LumenCloudSync.ReadRawTileGridData();
   if(raw==null||raw.Length==0)return;
   string hash=LumenCloudSync.ComputeHash(raw);
@@ -2244,7 +2366,7 @@ class Lumen : Window {
  internal void ReloadApps(){
   LumenAppScanner.ScanToFiles(root,true);
   launchSigCache.Clear();
-  cache.Clear();
+  cache=new IconCache();
   waiting.Clear();
   queue.Clear();
   ReadApps();
@@ -2283,7 +2405,34 @@ class Lumen : Window {
   }
  }
 
+ void WatchNativePins(){
+  string directory=Path.GetDirectoryName(nativeLayoutPath);
+  if(!Directory.Exists(directory)||!UsesNativePins())return;
+  pinChangeTimer=new DispatcherTimer(DispatcherPriority.Background,Dispatcher){Interval=TimeSpan.FromMilliseconds(800)};
+  pinChangeTimer.Tick+=delegate{
+   pinChangeTimer.Stop();
+   if(!exiting&&settings.SyncWindowsStartPins)SyncWindowsPins(false);
+  };
+  try{
+   var watcher=new FileSystemWatcher(directory,Path.GetFileName(nativeLayoutPath));
+   appWatchers.Add(watcher);
+   FileSystemEventHandler changed=delegate{
+    Dispatcher.BeginInvoke(new Action(delegate{
+     if(exiting||!settings.SyncWindowsStartPins)return;
+     pinChangeTimer.Stop();
+     pinChangeTimer.Start();
+    }),DispatcherPriority.Background);
+   };
+   watcher.Created+=changed;
+   watcher.Changed+=changed;
+   watcher.Renamed+=delegate{changed(null,null);};
+   watcher.EnableRaisingEvents=true;
+   cloudSyncTimer.Interval=TimeSpan.FromSeconds(20);
+  }catch(IOException){}catch(UnauthorizedAccessException){}catch(ArgumentException){}
+ }
+
  void DisposeWatchers(){
+  if(pinChangeTimer!=null)pinChangeTimer.Stop();
   if(appReloadTimer!=null){appReloadTimer.Stop();appReloadTimer=null;}
   for(int i=0;i<appWatchers.Count;i++){
    try{appWatchers[i].EnableRaisingEvents=false;appWatchers[i].Dispose();}catch{}
@@ -2292,7 +2441,6 @@ class Lumen : Window {
  }
 
  internal void PositionWindow(Rect? startBtnDeviceRect){
-  RefreshDpi();
   double dpiX=cachedDpiX>0?cachedDpiX:1.0;
   double dpiY=cachedDpiY>0?cachedDpiY:1.0;
   System.Drawing.Point probePt=startBtnDeviceRect.HasValue
@@ -2303,6 +2451,16 @@ class Lumen : Window {
    : System.Windows.Forms.Screen.FromPoint(probePt);
   if(scr==null)scr=System.Windows.Forms.Screen.PrimaryScreen;
   var devWa=scr.WorkingArea;
+  // Move the hidden HWND in physical pixels so WPF receives WM_DPICHANGED
+  // before converting the destination work area to logical units.
+  if(windowHandle!=IntPtr.Zero){
+   if(System.Windows.Forms.Screen.FromHandle(windowHandle).DeviceName!=scr.DeviceName){
+    SetWindowPos(windowHandle,IntPtr.Zero,devWa.Left,devWa.Top,0,0,0x0001|0x0004|0x0010);
+   }
+   RefreshDpi();
+   dpiX=cachedDpiX;
+   dpiY=cachedDpiY;
+  }
   double waLeft=devWa.Left/dpiX;
   double waTop=devWa.Top/dpiY;
   double waRight=devWa.Right/dpiX;
@@ -2354,7 +2512,6 @@ class Lumen : Window {
   for(int i=0;i<staggerItems.Count;i++){
    var item=staggerItems[i];
    if(item.Element!=null){
-    item.Element.CacheMode=null;
     if(restoreTransforms)item.Element.Opacity=1.0;
    }
    if(restoreTransforms&&item.Transform!=null){
@@ -2373,7 +2530,6 @@ class Lumen : Window {
   }
   tr.Y=startY;
   el.Opacity=startOp;
-  el.CacheMode=new BitmapCache{EnableClearType=true,RenderAtScale=cachedDpiX};
   staggerItems.Add(new StaggerItem{Element=el,Transform=tr,DelayMs=delayMs,DurationMs=durationMs,StartY=startY,StartOpacity=startOp});
   double end=delayMs+durationMs;
   if(end>animTotalMs)animTotalMs=end;
@@ -2482,7 +2638,7 @@ class Lumen : Window {
      double eVal=1.0-Math.Pow(1.0-u,5.0);
      double uOp=Math.Min(1.0,u/0.58);
      double opE=1.0-Math.Pow(1.0-uOp,3.0);
-     item.Transform.Y=item.StartY*(1.0-eVal);
+     item.Transform.Y=Math.Round(item.StartY*(1.0-eVal)*cachedDpiY)/cachedDpiY;
      item.Element.Opacity=item.StartOpacity+(1.0-item.StartOpacity)*opE;
     }
    }
@@ -2546,6 +2702,7 @@ class Lumen : Window {
   isHiding=false;
 
   if(!reversing){
+   if(windowHandle==IntPtr.Zero)new WindowInteropHelper(this).EnsureHandle();
    PositionWindow(startBtnRect);
    startY=targetTop+38;
    Topmost=!SuppressShellHooks&&settings.ResidentInTray;
@@ -2561,9 +2718,16 @@ class Lumen : Window {
    currentYDip=startY;
    stage.Opacity=startOp;
    contentTranslate.Y=0.0;
+   double previousDpiX=cachedDpiX,previousDpiY=cachedDpiY;
    Show();
    if(!SuppressShellHooks)Activate();
    RefreshDpi();
+   // WPF can defer the DPI change until the hidden window becomes visible.
+   if(previousDpiX!=cachedDpiX||previousDpiY!=cachedDpiY){
+    PositionWindow(startBtnRect);
+    startY=targetTop+38;
+    MoveHwnd(targetLeft,startY);
+   }
    if(windowHandle!=IntPtr.Zero){
     if(!glassApplied)glassApplied=Glass(windowHandle);
     if(!SuppressShellHooks)LumenShellIntegration.ForceForeground(windowHandle);
@@ -2584,7 +2748,7 @@ class Lumen : Window {
   animFromParallax=startPar;
   animToParallax=0.0;
 
-  // Per-child GPU BitmapCache is set in PrepareOpenStagger; leave main.CacheMode null
+  // Keep text on the same rendering path during entry and after it settles.
   PrepareOpenStagger(reversing);
 
   animWatch.Restart();
@@ -2679,6 +2843,7 @@ class Lumen : Window {
   FontFamily=new FontFamily("Microsoft YaHei UI");
   UseLayoutRounding=true;
   TextOptions.SetTextFormattingMode(this,TextFormattingMode.Display);
+  TextOptions.SetTextRenderingMode(this,TextRenderingMode.Grayscale);
   WindowChrome.SetWindowChrome(this,new WindowChrome{CaptionHeight=0,GlassFrameThickness=new Thickness(-1),ResizeBorderThickness=new Thickness(0),UseAeroCaptionButtons=false});
 
   if(SuppressShellHooks)ShowActivated=false;
@@ -2690,7 +2855,7 @@ class Lumen : Window {
   tintBrush=new SolidColorBrush(GlassColor(settings)){Opacity=1-settings.Transparency/100d};
   frame.Background=tintBrush;frame.BorderBrush=Rim();
   main.RenderTransform=contentTranslate;
-  DropZone(frame,StandaloneGroupKey);stage.Children.Add(frame);Content=new Viewbox{Child=stage};
+  DropZone(frame,StandaloneGroupKey);stage.Children.Add(frame);stage.Children.Add(guideLayer);Content=new Viewbox{Child=stage};
 
   SourceInitialized+=(s,e)=>{
    windowHandle=new WindowInteropHelper(this).Handle;
@@ -2865,6 +3030,7 @@ class Lumen : Window {
    StartMenuWatchers();
    if(settings.SyncWindowsStartPins)SyncWindowsPins(true);
    cloudSyncTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};
+   WatchNativePins();
    cloudSyncTimer.Tick+=delegate{if(!exiting&&settings.SyncWindowsStartPins)SyncWindowsPins(false);};
    if(settings.SyncWindowsStartPins)cloudSyncTimer.Start();
   }

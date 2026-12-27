@@ -6,6 +6,10 @@ public class LumenSettings
 {
     // Appearance
     public int Transparency = 57;
+    public const int DefaultGroupTitleFontSize = 13;
+    public const int MinGroupTitleFontSize = 10;
+    public const int MaxGroupTitleFontSize = 18;
+    public int GroupTitleFontSize = DefaultGroupTitleFontSize;
     public const string DefaultBase = "#182438";
     public string TextMode="Auto";
     public string GlassBase = DefaultBase;
@@ -132,6 +136,7 @@ public class LumenSettings
             s.original = doc;
             int tr = ReadInt(doc, "transparency", s.Transparency);
             s.Transparency = Clamp(tr, 20, 90);
+            s.GroupTitleFontSize = Clamp(ReadInt(doc, "groupTitleFontSize", s.GroupTitleFontSize), MinGroupTitleFontSize, MaxGroupTitleFontSize);
             string ink = (string)doc.Attribute("textMode");
             s.TextMode = ink == "Light" || ink == "Dark" ? ink : "Auto";
             s.GlassBase = ParseBase((string)doc.Attribute("glassBase")) ?? DefaultBase;
@@ -185,12 +190,14 @@ public class LumenSettings
     private XElement ToDocument()
     {
         Transparency = Clamp(Transparency, 20, 90);
+        GroupTitleFontSize = Clamp(GroupTitleFontSize, MinGroupTitleFontSize, MaxGroupTitleFontSize);
         NormalizeGlass();
         WindowPosition = NormalizePosition(WindowPosition);
         PowerMode = NormalizePowerMode(PowerMode);
 
         return new XElement("settings",
             new XAttribute("transparency", Transparency),
+            new XAttribute("groupTitleFontSize", GroupTitleFontSize),
             new XAttribute("textMode",TextMode),
             new XAttribute("glassBase",ParseBase(GlassBase)??DefaultBase),
             new XAttribute("glassTone", GlassTone),
@@ -274,6 +281,7 @@ public class LumenSettings
     public void ResetDefaults()
     {
         Transparency = 57;
+        GroupTitleFontSize = DefaultGroupTitleFontSize;
         TextMode="Auto";
         GlassBase=DefaultBase;
         GlassTone = 0;
