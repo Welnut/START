@@ -221,6 +221,7 @@ public static class LumenShortcut
         {
             task = scheduler.GetFolder(@"\").GetTask("START-Logon-" + sid);
         }
+        catch (System.IO.FileNotFoundException) { return null; }
         catch (COMException ex)
         {
             if (ex.ErrorCode == unchecked((int)0x80070002)) return null;

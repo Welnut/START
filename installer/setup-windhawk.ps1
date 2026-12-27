@@ -239,7 +239,7 @@ function Update-ModIniNonDestructive {
         $tmp = "$IniPath." + [guid]::NewGuid().ToString('N') + '.tmp'
         try {
             Write-Utf16LeBom -Path $tmp -Content $next
-            [System.IO.File]::Replace($tmp, $IniPath, $null)
+            [System.IO.File]::Replace($tmp, $IniPath, [System.Management.Automation.Language.NullString]::Value)
             Write-Host "Updated $IniPath (preserved custom sections)"
         } finally {
             if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }

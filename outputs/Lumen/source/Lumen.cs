@@ -21,8 +21,8 @@ using Brush=System.Windows.Media.Brush;
 [assembly: System.Reflection.AssemblyTitle("START")]
 [assembly: System.Reflection.AssemblyProduct("START")]
 [assembly: System.Reflection.AssemblyDescription("START")]
-[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
 
 public class Tile {
  public string Group,Name,Target,Icon,ImportedId;
