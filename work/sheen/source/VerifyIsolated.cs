@@ -596,12 +596,53 @@ class VerifyIntegration
             Check(readCfg.TextMode=="Dark" && readCfg.GlassBase=="#A01D4B" && readCfg.KeepMenuOpen && readCfg.DynamicGlint && readCfg.GlassTone==-70 && surf.GradientStops[0].Color.A==0 && edg.GradientStops[0].Color.A==255 && surf.GradientStops[3].Color.A==36,"Glass saved and applied");
             props.Close();
 
-            Check(LumenShellIntegration.CheckStartButtonHits(),"Start button center hit tests on all monitors");
+            int covered;
+            bool hitTests=LumenShellIntegration.CheckStartButtonHits(out covered);
+            if (!hitTests || covered==0) Check(hitTests,"Start button center hit tests on all monitors");
+            else Console.WriteLine("SKIP: Covered Start buttons: "+covered);
             Console.WriteLine("NO_SECOND_LIVE_HOOKS");
             // 8. VSync staggered open/close animation & mid-flight reversal execute cleanly
             win.ShowStartWindow(null);
+            var secondary=System.Windows.Forms.Screen.AllScreens.FirstOrDefault(screen=>!screen.Primary);
+            if(secondary!=null)
+                Check(System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(win).Handle).DeviceName==secondary.DeviceName &&
+                      !win.ShowActivated && !win.Topmost,"Test launcher on secondary display without activation");
             Check(win.LastStaggerCount >= 20, "Staggered open items prepared (incl. left rows): " + win.LastStaggerCount);
             win.HideStartWindow(false);
+            win.ShowStartWindow(null);
+            win.settings.KeepMenuOpen=false;
+            win.settings.HideOnDeactivate=true;
+            win.settings.ResidentInTray=true;
+            win.holdOpenCount++;
+            win.OnOutsideClick();
+            win.holdOpenCount--;
+            var hiding = typeof(Lumen).GetField("isHiding", System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance);
+            Check(!(bool)hiding.GetValue(win),"Modal interaction keeps menu open");
+            var popup=(ContextMenu)typeof(Lumen).GetMethod("GlassMenu",System.Reflection.BindingFlags.NonPublic|System.Reflection.BindingFlags.Instance).Invoke(win,null);
+            popup.Items.Add(new MenuItem{Header="Example"});
+            popup.StaysOpen=true;
+            popup.Focusable=false;
+            popup.IsHitTestVisible=false;
+            popup.PlacementTarget=win;
+            popup.Placement=System.Windows.Controls.Primitives.PlacementMode.Center;
+            popup.IsOpen=true;
+            Check(popup.IsOpen,"Popup opened before outside click");
+            win.OnOutsideClick();
+            Check(!popup.IsOpen && (bool)hiding.GetValue(win),"Outside click dismisses popup and launcher together");
+            win.ShowStartWindow(null);
+            var frame = new System.Windows.Threading.DispatcherFrame();
+            var timeout = new System.Windows.Threading.DispatcherTimer { Interval=TimeSpan.FromMilliseconds(430) };
+            timeout.Tick+=delegate{timeout.Stop();frame.Continue=false;};
+            win.settings.KeepMenuOpen=true;
+            timeout.Start();
+            System.Windows.Threading.Dispatcher.PushFrame(frame);
+            Check(win.IsVisible, "Reopening cancels the previous close deadline");
+            win.settings.KeepMenuOpen=false;
+            win.OnOutsideClick();
+            frame=new System.Windows.Threading.DispatcherFrame();
+            timeout.Start();
+            System.Windows.Threading.Dispatcher.PushFrame(frame);
+            Check(!win.IsVisible, "Outside click completes hide within deadline");
             win.ShowStartWindow(null);
             win.settings.KeepMenuOpen=true;
             win.OnOutsideClick();
@@ -676,6 +717,27 @@ class VerifyIntegration
                     Check(win.pins.Count == crCountBefore, "Cross-rep CloudSync does NOT create duplicate standalone pin");
                     var safeTile = new Tile("", "Aseprite Safe", safeLnkPath, fakeExe);
                     Check(!win.IsPinned(safeTile), "Same exe with distinct Arguments (--safe-mode) stays distinct");
+                    var aliasPin = new Tile("工具", "Aseprite alias", fakeExe, fakeExe);
+                    win.pins.Add(aliasPin);
+                    win.UnpinTarget(shellAppTile);
+                    Check(win.pins.Contains(aliasPin) && win.pins.Contains(lnkPin), "Ambiguous exact and alias matches preserve both pins");
+                    win.pins.Remove(aliasPin);
+                    var samePathPin = new Tile("工具", "Aseprite duplicate", lnkPath, fakeExe);
+                    win.pins.Add(samePathPin);
+                    win.UnpinTarget(new Tile("", "Aseprite", lnkPath, fakeExe));
+                    Check(win.pins.Contains(samePathPin) && win.pins.Contains(lnkPin), "Duplicate exact paths need a specific pin");
+                    win.pins.Remove(samePathPin);
+                    var oldStamp = File.GetLastWriteTimeUtc(lnkPath);
+                    var originalShortcut = File.ReadAllBytes(lnkPath);
+                    File.Copy(safeLnkPath, lnkPath, true);
+                    File.SetLastWriteTimeUtc(lnkPath, oldStamp);
+                    win.UnpinTarget(shellAppTile);
+                    Check(win.pins.Contains(lnkPin), "Retargeted shortcut survives stale unpin even with preserved timestamp");
+                    File.WriteAllBytes(lnkPath, originalShortcut);
+                    File.SetLastWriteTimeUtc(lnkPath, oldStamp.AddSeconds(2));
+                    Check(win.IsPinned(shellAppTile), "Changed shortcut refreshes pinned status");
+
+
                     win.UnpinTarget(shellAppTile);
                     Check(!win.pins.Contains(lnkPin), "Cross-rep UnpinTarget via shell:AppsFolder cleanly removes .lnk pin");
                 }
@@ -700,9 +762,3 @@ class VerifyIntegration
 
     }
 }
-
-
-
-
-
-

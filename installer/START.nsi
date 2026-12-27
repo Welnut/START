@@ -2,7 +2,7 @@ Unicode True
 SetCompressor /SOLID lzma
 
 !define APP_NAME "START"
-!define APP_VERSION "1.0.0"
+!define APP_VERSION "1.0.1"
 !define APP_PUBLISHER "Welnut"
 !define APP_URL "https://github.com/Welnut/START"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\START"
@@ -41,7 +41,7 @@ ShowUnInstDetails show
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.0.1.0"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "ProductName" "START"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "FileDescription" "START Windows 11 开始菜单安装程序"
@@ -61,13 +61,24 @@ Var CliWhOverride
 Var CliWhOffline
 Var CliWhPortableTarget
 
+!macro ManageStart action
+  InitPluginsDir
+  File /oname=$PLUGINSDIR\manage-start.ps1 "manage-start.ps1"
+  nsExec::ExecToLog '"$Ps64" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\manage-start.ps1" -AppDir "$INSTDIR" -Action ${action}'
+  Pop $0
+  ${If} $0 != 0
+    DetailPrint "START ${action} 失败（$0）。"
+    MessageBox MB_ICONSTOP|MB_OK "无法完成 START 操作（${action}）。请退出 START，检查任务计划程序后重试。" /SD IDOK
+    SetErrorLevel 1
+    Abort
+  ${EndIf}
+!macroend
+
 Section "START 主程序" SecCore
   SectionIn RO
   SetOutPath "$INSTDIR"
-
-  ; Stop ONLY a running START.exe whose path matches $INSTDIR\START.exe (safe during isolated tests)
   ${If} $CliIsolatedTest != "1"
-    nsExec::ExecToLog '"$Ps64" -NoProfile -ExecutionPolicy Bypass -Command "$$target = [IO.Path]::GetFullPath(\"$INSTDIR\START.exe\"); $$hit = Get-Process -Name START -ErrorAction SilentlyContinue | Where-Object { try { [string]::Equals($$_.Path, $$target, [StringComparison]::OrdinalIgnoreCase) } catch { $$false } }; if ($$hit) { Start-Process -FilePath $$target -ArgumentList \"--exit\" -Wait; Start-Sleep -Milliseconds 300 }"'
+    !insertmacro ManageStart Stop
   ${EndIf}
 
   File "..\build\START.exe"
@@ -140,17 +151,30 @@ Section "-ConfigureWindhawk" SecConfigureWindhawk
     Pop $0
     ${If} $0 != 0
       DetailPrint "Windhawk 配置返回错误码 $0"
-      ${IfNot} ${Silent}
-        MessageBox MB_OK|MB_ICONEXCLAMATION "Windhawk 配置未能自动完成（错误码 $0）。START 开始菜单本身仍可正常使用，稍后可重新运行安装程序重试。"
+      ${If} ${Silent}
+        SetErrorLevel 1
+        Abort
       ${EndIf}
+      MessageBox MB_OK|MB_ICONEXCLAMATION "Windhawk 配置未能自动完成（错误码 $0）。START 开始菜单本身仍可正常使用，稍后可重新运行安装程序重试。"
     ${EndIf}
+  ${Else}
+    ClearErrors
+    FileOpen $0 "$INSTDIR\windhawk-path.txt" w
+    IfErrors marker_error
+    FileWrite $0 "disabled"
+    FileClose $0
+    IfErrors marker_error marker_done
+    marker_error:
+      SetErrorLevel 1
+      Abort "无法保存 Windhawk 设置。"
+    marker_done:
   ${EndIf}
 SectionEnd
 
 Section "开机自动启动" SecAutoStart
   ${If} $CliIsolatedTest != "1"
     DetailPrint "正在配置开机自动启动..."
-    nsExec::ExecToLog '"$Ps64" -NoProfile -ExecutionPolicy Bypass -Command "$$exe = \"$INSTDIR\START.exe\"; $$asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($$exe)); $$t = $$asm.GetType(\"LumenShortcut\"); $$ok = $$t.GetMethod(\"SetAutoStart\").Invoke($$null, @($$true, $$exe)); if (-not $$ok) { exit 1 }"'
+    !insertmacro ManageStart Enable
   ${EndIf}
 SectionEnd
 
@@ -160,7 +184,7 @@ SectionEnd
 
 LangString DESC_SecCore ${LANG_SIMPCHINESE} "安装 START 主程序、图标与卸载程序（必装）。默认路径为当前用户目录，个人布局保存在 %LOCALAPPDATA%\START。"
 LangString DESC_SecGroupWindhawk ${LANG_SIMPCHINESE} "任务栏、通知中心、日历与搜索框的液态玻璃效果依赖 Windhawk。取消勾选可仅安装 START 开始菜单。"
-LangString DESC_SecWindhawk ${LANG_SIMPCHINESE} "如已安装 Windhawk 将直接复用；未安装时自动在线下载官方最新版 Windhawk 并以便携模式安装。"
+LangString DESC_SecWindhawk ${LANG_SIMPCHINESE} "如已安装 Windhawk 将直接复用；未安装时自动在线下载官方 Windhawk 1.7.3 并以便携模式安装。"
 LangString DESC_SecModTaskbar ${LANG_SIMPCHINESE} "配置 Windows 11 Taskbar Styler（含多屏动态玻璃补丁）。仅在便携版 Windhawk 中自动编译部署。"
 LangString DESC_SecModNotif ${LANG_SIMPCHINESE} "配置 Windows 11 Notification Center Styler（通知中心、日历、控制中心与搜索框玻璃）。"
 LangString DESC_SecAutoStart ${LANG_SIMPCHINESE} "登录 Windows 后在后台静默启动 START。"
@@ -277,6 +301,10 @@ Function .onInit
   ${GetOptions} $R0 "/ISOLATEDTEST" $R1
   ${IfNot} ${Errors}
     StrCpy $CliIsolatedTest "1"
+    StrCpy $CliNoRun "1"
+    StrCpy $CliNoLaunchWh "1"
+    !insertmacro UnselectSection ${SecShortcut}
+    !insertmacro UnselectSection ${SecAutoStart}
   ${EndIf}
 
   ClearErrors
@@ -286,6 +314,12 @@ Function .onInit
   ClearErrors
   ${GetOptions} $R0 "/WHPORTABLETARGET=" $CliWhPortableTarget
 
+  ${If} $CliIsolatedTest == "1"
+  ${AndIf} $CliWhOverride == ""
+    !insertmacro UnselectSection ${SecWindhawk}
+    !insertmacro UnselectSection ${SecModTaskbar}
+    !insertmacro UnselectSection ${SecModNotif}
+  ${EndIf}
   Call DetectExistingWindhawk
   ${If} $DetectedWindhawk != ""
     SectionSetText ${SecWindhawk} "复用已安装的 Windhawk（$DetectedWindhawk）"
@@ -302,14 +336,6 @@ Function .onSelChange
 FunctionEnd
 
 Function .onInstSuccess
-  ; If user unchecked Windhawk, explicitly write windhawk-path.txt = disabled
-  ${IfNot} ${SectionIsSelected} ${SecWindhawk}
-    InitPluginsDir
-    SetOutPath "$PLUGINSDIR\whskip"
-    File "setup-windhawk.ps1"
-    nsExec::ExecToLog '"$Ps64" -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\whskip\setup-windhawk.ps1" -AppDir "$INSTDIR" -WindhawkAction Skip'
-  ${EndIf}
-
   ${If} ${Silent}
   ${AndIf} $CliNoRun != "1"
     Exec '"$INSTDIR\START.exe" --background'
@@ -325,24 +351,15 @@ Function un.onInit
 FunctionEnd
 
 Section "Uninstall"
-  ; Gracefully exit ONLY if running START.exe matches $INSTDIR\START.exe
-  nsExec::ExecToLog '"$Ps64" -NoProfile -ExecutionPolicy Bypass -Command "$$target = [IO.Path]::GetFullPath(\"$INSTDIR\START.exe\"); $$hit = Get-Process -Name START -ErrorAction SilentlyContinue | Where-Object { try { [string]::Equals($$_.Path, $$target, [StringComparison]::OrdinalIgnoreCase) } catch { $$false } }; if ($$hit) { Start-Process -FilePath $$target -ArgumentList \"--exit\" -Wait; Start-Sleep -Milliseconds 300 }"'
-
-  ; Remove autostart only if it belongs to $INSTDIR\START.exe
-  nsExec::ExecToLog '"$Ps64" -NoProfile -ExecutionPolicy Bypass -Command "$$exe = [IO.Path]::GetFullPath(\"$INSTDIR\START.exe\"); if (Test-Path -LiteralPath $$exe) { $$asm = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($$exe)); $$t = $$asm.GetType(\"LumenShortcut\"); $$null = $$t.GetMethod(\"SetAutoStart\").Invoke($$null, @($$false, $$exe)) }"'
-
-  ; Remove Start Menu shortcut only if it points to $INSTDIR\START.exe
-  nsExec::ExecToLog '"$Ps64" -NoProfile -ExecutionPolicy Bypass -Command "$$lnk = [IO.Path]::Combine([Environment]::GetFolderPath(\"Programs\"), \"START.lnk\"); if (Test-Path -LiteralPath $$lnk) { $$sh = New-Object -ComObject WScript.Shell; $$sc = $$sh.CreateShortcut($$lnk); if ([string]::Equals($$sc.TargetPath, \"$INSTDIR\START.exe\", [StringComparison]::OrdinalIgnoreCase)) { Remove-Item -LiteralPath $$lnk -Force } }"'
-
-  ; If portable Windhawk was installed inside $INSTDIR by START, stop it cleanly before deleting $INSTDIR\Windhawk
-  ${If} ${FileExists} "$INSTDIR\windhawk-installed-by-start.txt"
-    ${If} ${FileExists} "$INSTDIR\Windhawk\windhawk.exe"
-      nsExec::ExecToLog '"$INSTDIR\Windhawk\windhawk.exe" -exit -wait'
-      RMDir /r "$INSTDIR\Windhawk"
-    ${EndIf}
-  ${EndIf}
-
+  ; Windhawk may be shared or hold user-installed mods, even under $INSTDIR.
+  !insertmacro ManageStart Uninstall
+  SetOutPath "$TEMP"
+  ClearErrors
   Delete "$INSTDIR\START.exe"
+  ${If} ${Errors}
+    SetErrorLevel 1
+    Abort "无法移除 START.exe，请退出程序后重试。"
+  ${EndIf}
   Delete "$INSTDIR\windhawk-path.txt"
   Delete "$INSTDIR\windhawk-installed-by-start.txt"
   Delete "$INSTDIR\LICENSE"
@@ -354,6 +371,8 @@ Section "Uninstall"
   ReadRegStr $0 HKCU "${UNINST_KEY}" "InstallLocation"
   ${If} $0 == "$INSTDIR"
     DeleteRegKey HKCU "${UNINST_KEY}"
+  ${Else}
+    Return
   ${EndIf}
 
   ; Always preserve %LOCALAPPDATA%\START in silent mode; ask interactively with default No

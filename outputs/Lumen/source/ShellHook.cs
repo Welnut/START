@@ -262,7 +262,11 @@ public static class LumenShortcut
 
     public static bool GetAutoStart()
     {
-        string exe = Assembly.GetExecutingAssembly().Location;
+        return GetAutoStartForPath(Assembly.GetExecutingAssembly().Location);
+    }
+
+    internal static bool GetAutoStartForPath(string exe)
+    {
         try
         {
             dynamic task = LogonTask(exe);
@@ -282,6 +286,16 @@ public static class LumenShortcut
     }
 
     public static bool SetAutoStart(bool enable, string exePath)
+    {
+        return SetAutoStartCore(enable, exePath, false);
+    }
+
+    public static bool SetAutoStartQuiet(bool enable, string exePath)
+    {
+        return SetAutoStartCore(enable, exePath, true);
+    }
+
+    private static bool SetAutoStartCore(bool enable, string exePath, bool quiet)
     {
         try
         {
@@ -303,14 +317,14 @@ public static class LumenShortcut
                 else if (ours)
                     key.DeleteValue(RunValueName, false);
             }
-            if (GetAutoStart() != enable)
+            if (GetAutoStartForPath(exePath) != enable)
                 throw new InvalidOperationException("请在系统启动应用中检查 START 的启用状态。");
             return true;
         }
         catch (Exception ex)
         {
             Debug.WriteLine(ex);
-            System.Windows.MessageBox.Show("无法更改登录启动设置。请检查任务计划程序。\n" + ex.Message, "START");
+            if (!quiet) System.Windows.MessageBox.Show("无法更改登录启动设置。请检查任务计划程序。\n" + ex.Message, "START");
             return false;
         }
     }
@@ -1131,8 +1145,9 @@ public class LumenShellIntegration : IDisposable
         return GetWindowRect(button, out btnRect);
     }
 
-    internal static bool CheckStartButtonHits()
+    internal static bool CheckStartButtonHits(out int covered)
     {
+        covered = 0;
         IntPtr tray = FindWindow("Shell_TrayWnd", null);
         if (tray == IntPtr.Zero) return false;
         IntPtr secondary = IntPtr.Zero;
@@ -1149,7 +1164,8 @@ public class LumenShellIntegration : IDisposable
                 hitRoot = GetAncestor(WindowFromPoint(probe), GA_ROOT);
             }
             var center = new POINT { X = (physical.L + physical.R) / 2, Y = (physical.T + physical.B) / 2 };
-            if (hitRoot == tray && (!TryHitStartButton(center, out actual) || !actual.Equals(expected))) return false;
+            if (hitRoot != tray) covered++;
+            else if (!TryHitStartButton(center, out actual) || !actual.Equals(expected)) return false;
             secondary = FindWindowEx(IntPtr.Zero, secondary, "Shell_SecondaryTrayWnd", null);
             tray = secondary;
         }
@@ -1173,12 +1189,12 @@ public class LumenShellIntegration : IDisposable
 
     private bool IsInsideApplication(POINT pt)
     {
-        RECT wr;
-        if (!GetWindowRect(_hwnd, out wr)) return true;
-        if (PointInRect(pt, wr)) return true;
+        IntPtr hit = WindowFromPoint(pt);
         uint hitPid;
-        GetWindowThreadProcessId(WindowFromPoint(pt), out hitPid);
-        return hitPid == _currentPid;
+        if (hit != IntPtr.Zero && GetWindowThreadProcessId(hit, out hitPid) != 0)
+            return hitPid == _currentPid;
+        RECT bounds;
+        return !GetWindowRect(_hwnd, out bounds) || PointInRect(pt, bounds);
     }
 
     private static bool SendMaskAndReleaseWin(ushort winVk)

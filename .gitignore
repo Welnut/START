@@ -9,6 +9,7 @@
 /installer/*
 !/installer/START.nsi
 !/installer/setup-windhawk.ps1
+!/installer/manage-start.ps1
 !/installer/mods/
 /installer/mods/*
 !/installer/mods/*.wh.cpp

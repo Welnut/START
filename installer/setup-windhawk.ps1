@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$AppDir,
     [ValidateSet('Auto', 'Skip')][string]$WindhawkAction = 'Auto',
     [switch]$EnableTaskbarMod,
@@ -146,8 +146,8 @@ function Load-StartAssembly {
 
 function Download-WindhawkOfflineInstaller {
     param([string]$OutFile)
-    $url = 'https://github.com/ramensoftware/windhawk/releases/latest/download/windhawk_setup_offline.exe'
-    Write-Host "Downloading latest official Windhawk offline installer..."
+    $url = 'https://github.com/ramensoftware/windhawk/releases/download/v1.7.3/windhawk_setup_offline.exe'
+    Write-Host "Downloading official v1.7.3 Windhawk offline installer..."
     Write-Host "URL: $url"
     $curl = Get-Command 'curl.exe' -ErrorAction SilentlyContinue
     if ($curl) {
@@ -160,28 +160,18 @@ function Download-WindhawkOfflineInstaller {
         Invoke-WebRequest -Uri $url -OutFile $OutFile -UseBasicParsing
     }
 
-    if (-not (Test-Path -LiteralPath $OutFile) -or (Get-Item -LiteralPath $OutFile).Length -lt 10000000) {
-        throw "Downloaded Windhawk installer is missing or unexpectedly small."
-    }
+}
 
-    $fs = [System.IO.File]::OpenRead($OutFile)
-    try {
-        $b0 = $fs.ReadByte()
-        $b1 = $fs.ReadByte()
-        if ($b0 -ne 0x4D -or $b1 -ne 0x5A) {
-            throw "Downloaded file is not a valid Windows executable."
-        }
-    } finally {
-        $fs.Dispose()
+function Assert-WindhawkInstaller {
+    param([Parameter(Mandatory)][string]$Path)
+    # Pin the offline asset from the official v1.7.3 GitHub release.
+    $expected = '4d93016570f982326eebdfc9068e924ff21f6448534ea32672bb4c1d52a8193b'
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $expected) {
+        throw 'Windhawk installer SHA256 mismatch. Expected the official v1.7.3 offline installer.'
     }
-
-    $sig = Get-AuthenticodeSignature -FilePath $OutFile
-    Write-Host "Signature status: $($sig.Status)"
-    if ($sig.Status -eq 'HashMismatch' -or $sig.Status -eq 'NotTrusted') {
-        throw "Windhawk installer signature verification failed: $($sig.Status)"
-    }
-    if ($sig.Status -eq 'Valid' -and $sig.SignerCertificate) {
-        Write-Host "Signer: $($sig.SignerCertificate.Subject)"
+    $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($sig.Status -ne 'Valid' -or !$sig.SignerCertificate) {
+        throw "Windhawk signature verification failed: $($sig.Status)"
     }
 }
 
@@ -289,7 +279,7 @@ if ($whRoot) {
     $tempSetup = $null
     $setupExe = $null
     try {
-        if (-not [string]::IsNullOrWhiteSpace($OfflineInstallerPath) -and (Test-Path -LiteralPath $OfflineInstallerPath)) {
+        if (-not [string]::IsNullOrWhiteSpace($OfflineInstallerPath)) {
             $setupExe = [System.IO.Path]::GetFullPath($OfflineInstallerPath)
             Write-Host "Using provided Windhawk offline installer: $setupExe"
         } else {
@@ -298,6 +288,7 @@ if ($whRoot) {
             $setupExe = $tempSetup
         }
 
+        Assert-WindhawkInstaller -Path $setupExe
         Write-Host "Installing Windhawk portable edition to: $whRoot"
         # Per NSIS / Windhawk spec: /D= MUST be the final argument and MUST NOT be quoted.
         $proc = Start-Process -FilePath $setupExe -ArgumentList "/S /PORTABLE /D=$whRoot" -Wait -PassThru

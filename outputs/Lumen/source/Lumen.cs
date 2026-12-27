@@ -21,8 +21,8 @@ using Brush=System.Windows.Media.Brush;
 [assembly: System.Reflection.AssemblyTitle("START")]
 [assembly: System.Reflection.AssemblyProduct("START")]
 [assembly: System.Reflection.AssemblyDescription("START")]
-[assembly: System.Reflection.AssemblyVersion("1.0.0.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.1.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.1.0")]
 
 public class Tile {
  public string Group,Name,Target,Icon,ImportedId;
@@ -125,6 +125,8 @@ class Lumen : Window {
  internal bool syncingOpacity;
  internal bool exiting;
  internal int holdOpenCount;
+ readonly HashSet<ContextMenu> openMenus=new HashSet<ContextMenu>();
+ readonly DispatcherTimer closeDeadline=new DispatcherTimer { Interval=TimeSpan.FromMilliseconds(300) };
  internal DateTime lastDeactivateHideUtc=DateTime.MinValue;
  internal bool noticeActive;
  DispatcherTimer noticeTimer;
@@ -486,8 +488,8 @@ class Lumen : Window {
  <Trigger Property='IsEnabled' Value='False'><Setter TargetName='tile' Property='Opacity' Value='.45'/></Trigger></ControlTemplate.Triggers></ControlTemplate>");
   }
   var m=new ContextMenu{Template=menuShell,HasDropShadow=false,FontFamily=new FontFamily("Microsoft YaHei UI"),FontSize=13,Foreground=B(white)};
-  m.Opened+=(s,e)=>{holdOpenCount++;ApplyPopupGlass(m);};
-  m.Closed+=(s,e)=>{if(holdOpenCount>0)holdOpenCount--;};
+  m.Opened+=(s,e)=>{openMenus.Add(m);ApplyPopupGlass(m);};
+  m.Closed+=(s,e)=>openMenus.Remove(m);
   return m;
  }
  static void AddSeparator(ContextMenu m){
@@ -559,92 +561,84 @@ class Lumen : Window {
  static readonly Guid IID_IShellItem2=new Guid("7e9fb0d3-919f-4307-ab2e-9b1860310c93");
  static PROPERTYKEY PKEY_Link_TargetParsingPath=new PROPERTYKEY{fmtid=new Guid("B9B4B3FC-2B51-4A42-B5D8-324146AFCF25"),pid=2};
  static PROPERTYKEY PKEY_Link_Arguments=new PROPERTYKEY{fmtid=new Guid("436F2667-14E2-4FEB-B30A-146C53B5B674"),pid=100};
- static readonly System.Collections.Concurrent.ConcurrentDictionary<string,string> launchSigCache=
-  new System.Collections.Concurrent.ConcurrentDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+ sealed class CachedLaunch{
+  public string Signature;
+  public DateTime Modified;
+  public DateTime Expires;
+ }
+ static readonly System.Collections.Concurrent.ConcurrentDictionary<string,CachedLaunch> launchSigCache=
+  new System.Collections.Concurrent.ConcurrentDictionary<string,CachedLaunch>(StringComparer.OrdinalIgnoreCase);
 
- static string ResolveShellTargetSignature(string target){
+ static string ResolveShellTargetSignature(string target,bool refresh=false){
   if(string.IsNullOrWhiteSpace(target))return "";
-  string cached;
-  if(launchSigCache.TryGetValue(target,out cached))return cached;
-  string sig="";
+  string normalized=NormKey(target);
+  bool shortcut=IsFullPath(normalized)&&normalized.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase);
+  if(IsFullPath(normalized)&&!shortcut)return normalized;
+  if(!shortcut&&!target.StartsWith("shell:",StringComparison.OrdinalIgnoreCase))return "";
+  string source=shortcut?normalized:target;
   try{
-   bool isLnk=target.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase);
-   if(IsFullPath(target)&&!isLnk){
-    sig=NormKey(target);
-   }else if(target.StartsWith("shell:",StringComparison.OrdinalIgnoreCase)){
-    string norm=NormKey(target);
-    if(IsFullPath(norm)&&!norm.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase)){
-     sig=norm;
-    }else{
-     Guid iid=IID_IShellItem2;
-     IShellItem2 item;
-     if(SHCreateItemFromParsingName(target,IntPtr.Zero,ref iid,out item)==0&&item!=null){
-      try{
-       string tpp=null,args=null;
-       item.GetString(ref PKEY_Link_TargetParsingPath,out tpp);
-       item.GetString(ref PKEY_Link_Arguments,out args);
-       if(!string.IsNullOrWhiteSpace(tpp)){
-        string np=NormKey(tpp);
-        if(IsFullPath(np)){
-         string argPart=(args??"").Trim();
-         sig=argPart.Length>0?(np+" || "+argPart):np;
-        }
-       }
-      }finally{Marshal.ReleaseComObject(item);}
-     }
-    }
-   }else if(IsFullPath(target)&&isLnk&&File.Exists(target)){
-    Guid iid=IID_IShellItem2;
-    IShellItem2 item;
-    if(SHCreateItemFromParsingName(target,IntPtr.Zero,ref iid,out item)==0&&item!=null){
-     try{
-      string tpp=null,args=null;
-      item.GetString(ref PKEY_Link_TargetParsingPath,out tpp);
-      item.GetString(ref PKEY_Link_Arguments,out args);
-      if(!string.IsNullOrWhiteSpace(tpp)){
-       string np=NormKey(tpp);
-       if(IsFullPath(np)){
-        string argPart=(args??"").Trim();
-        sig=argPart.Length>0?(np+" || "+argPart):np;
-       }
-      }
-     }finally{Marshal.ReleaseComObject(item);}
-    }
+   DateTime now=DateTime.UtcNow;
+   CachedLaunch cached;
+   if(!refresh&&launchSigCache.TryGetValue(source,out cached)&&cached.Expires>now){
+    if(!shortcut||File.GetLastWriteTimeUtc(source)==cached.Modified)return cached.Signature;
    }
-  }catch{}
-  launchSigCache[target]=sig;
-  return sig;
+   DateTime modified=shortcut?File.GetLastWriteTimeUtc(source):DateTime.MinValue;
+   Guid iid=IID_IShellItem2;
+   IShellItem2 item;
+   if(SHCreateItemFromParsingName(source,IntPtr.Zero,ref iid,out item)!=0||item==null)return "";
+   try{
+    string path,args;
+    if(item.GetString(ref PKEY_Link_TargetParsingPath,out path)<0)return "";
+    string exe=NormKey(path);
+    if(!IsFullPath(exe))return "";
+    item.GetString(ref PKEY_Link_Arguments,out args);
+    string arguments=(args??"").Trim();
+    string signature=arguments.Length>0?exe+" || "+arguments:exe;
+    launchSigCache[source]=new CachedLaunch{Signature=signature,Modified=modified,Expires=now.AddSeconds(30)};
+    return signature;
+   }finally{Marshal.ReleaseComObject(item);}
+  }catch(Exception ex){Debug.WriteLine(ex.Message);return "";}
  }
 
  static bool SameTarget(Tile a,Tile b){
   if(a==null||b==null||string.IsNullOrEmpty(a.Target)||string.IsNullOrEmpty(b.Target))return false;
-  string na=NormKey(a.Target),nb=NormKey(b.Target);
-  if(!string.IsNullOrEmpty(na)&&na==nb)return true;
-  string sa=ResolveShellTargetSignature(a.Target);
-  string sb=ResolveShellTargetSignature(b.Target);
-  if(!string.IsNullOrEmpty(sa)&&!string.IsNullOrEmpty(sb))return sa==sb;
-  return false;
+  if(NormKey(a.Target)==NormKey(b.Target))return true;
+  string signature=ResolveShellTargetSignature(a.Target);
+  return signature.Length>0&&signature==ResolveShellTargetSignature(b.Target);
  }
 
  Tile FindPinned(Tile tile,bool requireUnique=false){
-  if(tile==null)return null;
+  if(tile==null||string.IsNullOrWhiteSpace(tile.Target))return null;
   var candidates=pins.Where(x=>!IsPic(x.Group)&&!IsRecent(x.Group)).ToList();
   if(candidates.Contains(tile))return tile;
-  string nt=NormKey(tile.Target);
-  if(!string.IsNullOrEmpty(nt)){
-   var exact=candidates.FirstOrDefault(x=>NormKey(x.Target)==nt);
+
+  string target=NormKey(tile.Target);
+  if(!requireUnique){
+   var exact=candidates.FirstOrDefault(x=>NormKey(x.Target)==target);
    if(exact!=null)return exact;
   }
-  var sigHits=candidates.Where(x=>SameTarget(x,tile)).ToList();
-  if(requireUnique&&sigHits.Count!=1)return null;
-  return sigHits.FirstOrDefault();
+  // Destructive actions re-read shortcuts even when the modified time was preserved.
+  string signature=ResolveShellTargetSignature(tile.Target,requireUnique);
+  Tile match=null;
+  foreach(var pin in candidates){
+   if(NormKey(pin.Target)!=target&&(signature.Length==0||
+      ResolveShellTargetSignature(pin.Target,requireUnique)!=signature))continue;
+   if(!requireUnique)return pin;
+   if(match!=null)return null;
+   match=pin;
+  }
+  return match;
  }
 
- internal bool IsPinned(Tile t){return FindPinned(t,false)!=null;}
+ internal bool IsPinned(Tile t){return FindPinned(t)!=null;}
 
  internal void UnpinTarget(Tile t){
   Tile pin=FindPinned(t,true);
-  if(pin!=null&&pins.Remove(pin)&&Save())Notify("已从「开始」屏幕取消固定");
+  if(pin==null){
+   Notify("无法唯一定位磁贴，请在对应分组中取消固定");
+   return;
+  }
+  if(pins.Remove(pin)&&Save())Notify("已从「开始」屏幕取消固定");
  }
  string ResolveShortcutTarget(string lnkPath){
   object shell=null;object sc=null;
@@ -751,7 +745,7 @@ class Lumen : Window {
   b.LostMouseCapture+=(s,e)=>down=false;
   var menu=GlassMenu();
   menu.Opened+=(s,e)=>PopulateTileMenu(menu,t,fromRecentCard);
-  PopulateTileMenu(menu,t,fromRecentCard);
+  menu.Items.Add(new MenuItem{Visibility=Visibility.Collapsed});
   b.ContextMenu=menu;
  }
  internal void Add(Tile t,string group,Tile before,bool after=false){
@@ -2121,7 +2115,7 @@ class Lumen : Window {
    else if(!settings.SyncWindowsStartPins&&cloudSyncTimer.IsEnabled)cloudSyncTimer.Stop();
   }
   if(settings.SyncWindowsStartPins&&!SuppressShellHooks)SyncWindowsPins(false);
-  Topmost=settings.ResidentInTray;
+  Topmost=!SuppressShellHooks&&settings.ResidentInTray;
   ShowInTaskbar=!settings.ResidentInTray;
  }
 
@@ -2255,7 +2249,7 @@ class Lumen : Window {
       appReloadTimer.Start();
      }),DispatcherPriority.Background);
     };
-    w.Created+=onEvt;w.Deleted+=onEvt;
+    w.Created+=onEvt;w.Deleted+=onEvt;w.Changed+=onEvt;
     w.Renamed+=delegate{onEvt(null,null);};
     w.EnableRaisingEvents=true;
     appWatchers.Add(w);
@@ -2278,7 +2272,9 @@ class Lumen : Window {
   System.Drawing.Point probePt=startBtnDeviceRect.HasValue
    ?new System.Drawing.Point((int)Math.Round(startBtnDeviceRect.Value.Left+startBtnDeviceRect.Value.Width/2.0),(int)Math.Round(startBtnDeviceRect.Value.Top+startBtnDeviceRect.Value.Height/2.0))
    :System.Windows.Forms.Control.MousePosition;
-  System.Windows.Forms.Screen scr=System.Windows.Forms.Screen.FromPoint(probePt);
+  var scr=SuppressShellHooks
+   ? System.Windows.Forms.Screen.AllScreens.FirstOrDefault(screen=>!screen.Primary)
+   : System.Windows.Forms.Screen.FromPoint(probePt);
   if(scr==null)scr=System.Windows.Forms.Screen.PrimaryScreen;
   var devWa=scr.WorkingArea;
   double waLeft=devWa.Left/dpiX;
@@ -2418,6 +2414,7 @@ class Lumen : Window {
  }
 
  void StopWindowAnim(bool restoreStagger){
+  closeDeadline.Stop();
   if(animActive){
    CompositionTarget.Rendering-=OnAnimationFrame;
    animActive=false;
@@ -2525,7 +2522,7 @@ class Lumen : Window {
   if(!reversing){
    PositionWindow(startBtnRect);
    startY=targetTop+38;
-   Topmost=settings.ResidentInTray;
+   Topmost=!SuppressShellHooks&&settings.ResidentInTray;
    ShowInTaskbar=!settings.ResidentInTray;
    if(query.Text.Length>0)query.Clear();
    if(recentDirty){
@@ -2539,17 +2536,18 @@ class Lumen : Window {
    stage.Opacity=startOp;
    contentTranslate.Y=0.0;
    Show();
-   Activate();
+   if(!SuppressShellHooks)Activate();
    RefreshDpi();
    if(windowHandle!=IntPtr.Zero){
     if(!glassApplied)glassApplied=Glass(windowHandle);
-    LumenShellIntegration.ForceForeground(windowHandle);
+    if(!SuppressShellHooks)LumenShellIntegration.ForceForeground(windowHandle);
    }
-  }else{
+  }else if(!SuppressShellHooks){
    Activate();
    if(windowHandle!=IntPtr.Zero)LumenShellIntegration.ForceForeground(windowHandle);
   }
 
+  if(isHiding||!IsVisible)return;
   animOpening=true;
   animDurationMs=230;
   animOpDurationMs=120;
@@ -2567,7 +2565,7 @@ class Lumen : Window {
   animActive=true;
   CompositionTarget.Rendering+=OnAnimationFrame;
 
-  query.Focus();
+  if(!SuppressShellHooks)query.Focus();
  }
 
  internal void HideStartWindow(){HideStartWindow(false);}
@@ -2578,6 +2576,7 @@ class Lumen : Window {
    return;
   }
   if(!IsVisible)return;
+  foreach(var menu in openMenus.ToArray())menu.IsOpen=false;
   if(immediate){
    StopWindowAnim(true);
    isHiding=false;
@@ -2612,6 +2611,7 @@ class Lumen : Window {
   animToOp=0.0;
   animFromParallax=startPar;
   animToParallax=10.0;
+  closeDeadline.Start();
   animWatch.Restart();
   animActive=true;
   CompositionTarget.Rendering+=OnAnimationFrame;
@@ -2654,8 +2654,9 @@ class Lumen : Window {
   TextOptions.SetTextFormattingMode(this,TextFormattingMode.Display);
   WindowChrome.SetWindowChrome(this,new WindowChrome{CaptionHeight=0,GlassFrameThickness=new Thickness(-1),ResizeBorderThickness=new Thickness(0),UseAeroCaptionButtons=false});
 
+  if(SuppressShellHooks)ShowActivated=false;
   PositionWindow(null);
-  Topmost=settings.ResidentInTray;
+  Topmost=!SuppressShellHooks&&settings.ResidentInTray;
   ShowInTaskbar=!settings.ResidentInTray;
 
   var frame=Box(main,"#76132138",10,20);frame.Width=FrameWidth;frame.Height=FrameHeight;frame.BorderThickness=new Thickness(1);
@@ -2678,11 +2679,15 @@ class Lumen : Window {
    if(shell!=null)shell.AttachWindow(windowHandle);
   };
 
-  Deactivated+=(s,e)=>{
-   if(!exiting&&!isHiding&&!settings.KeepMenuOpen&&settings.HideOnDeactivate&&settings.ResidentInTray&&holdOpenCount==0&&IsVisible){
-    lastDeactivateHideUtc=DateTime.UtcNow;
-    HideStartWindow(false);
-   }
+  closeDeadline.Tick+=delegate{
+   closeDeadline.Stop();
+   if(isHiding&&IsVisible&&!exiting)HideStartWindow(true);
+  };
+  Deactivated+=delegate{
+   if(openMenus.Count!=0||holdOpenCount!=0)return;
+   Dispatcher.BeginInvoke(new Action(delegate{
+    if(!IsActive&&openMenus.Count==0)OnOutsideClick();
+   }),DispatcherPriority.Background);
   };
 
   main.RowDefinitions.Add(new RowDefinition{Height=new GridLength(54)});
@@ -2839,7 +2844,7 @@ class Lumen : Window {
 
   ApplyAppearance();
   Draw();Filter();
-  Loaded+=(s,e)=>{query.Focus();VisibleIcons();};
+  Loaded+=(s,e)=>{if(!SuppressShellHooks)query.Focus();VisibleIcons();};
  }
 }
 

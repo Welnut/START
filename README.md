@@ -7,7 +7,7 @@ START 是一款 Windows 11 开始菜单替代工具，使用 C# 和 WPF 开发�
 前往 [GitHub Releases](https://github.com/Welnut/START/releases) 下载 `START-Setup-x64.exe`（Windows 11 x64）：
 
 - **自动识别/复用 Windhawk**：安装程序会自动检测本机已有的 Windhawk（便携版或标准安装版）并直接复用，不会覆盖已有主题或配置。
-- **按需在线安装 Windhawk**：若未检测到 Windhawk，可勾选「在线安装官方 Windhawk（便携版）」自动拉取最新版官方 Windhawk，并在安装时自动编译配置任务栏、通知中心、日历与搜索框液态玻璃模块。
+- **按需在线安装 Windhawk**：若未检测到 Windhawk，可勾选「在线安装官方 Windhawk（便携版）」下载官方 Windhawk 1.7.3 离线包并验证 SHA-256 和数字签名，并在安装时自动编译配置任务栏、通知中心、日历与搜索框液态玻璃模块。
 - **独立使用**：也可以取消勾选 Windhawk，仅使用 START 的开始菜单和自身玻璃效果。
 - **数据保护**：默认安装到 `%LOCALAPPDATA%\Programs\START`，个人布局与配置保存在 `%LOCALAPPDATA%\START`。卸载时默认保留个人布局数据。
 
