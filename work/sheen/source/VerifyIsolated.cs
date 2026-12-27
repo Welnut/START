@@ -641,6 +641,44 @@ class VerifyIntegration
                 win.UnpinTarget(new Tile("", "Twins", @"shell:AppsFolder\Demo.Unrelated"));
                 Check(win.pins.Contains(testPinB), "Matching display name alone never authorizes unpin");
                 win.UnpinTarget(testPinB);
+
+                // Cross-representation .lnk vs shell:AppsFolder\exe deduplication & argument distinction
+                {
+                    string crDir = Directory.CreateDirectory(Path.Combine(tempDir, "crossrep")).FullName;
+                    string fakeExe = Path.Combine(crDir, "AsepriteTest.exe");
+                    File.WriteAllBytes(fakeExe, new byte[] { 0x4D, 0x5A });
+                    string lnkPath = Path.Combine(crDir, "AsepriteTest.lnk");
+                    string safeLnkPath = Path.Combine(crDir, "AsepriteSafe.lnk");
+                    object wsh = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+                    object sc1 = wsh.GetType().InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, wsh, new object[] { lnkPath });
+                    sc1.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc1, new object[] { fakeExe });
+                    sc1.GetType().InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc1, null);
+                    object sc2 = wsh.GetType().InvokeMember("CreateShortcut", System.Reflection.BindingFlags.InvokeMethod, null, wsh, new object[] { safeLnkPath });
+                    sc2.GetType().InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, sc2, new object[] { fakeExe });
+                    sc2.GetType().InvokeMember("Arguments", System.Reflection.BindingFlags.SetProperty, null, sc2, new object[] { "--safe-mode" });
+                    sc2.GetType().InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, sc2, null);
+
+                    var lnkPin = new Tile("创作", "AsepriteTest", lnkPath, fakeExe);
+                    win.pins.Add(lnkPin);
+                    var shellAppTile = new Tile("", "AsepriteTest", @"shell:AppsFolder\" + fakeExe, "");
+                    Check(win.IsPinned(shellAppTile), "Cross-rep shell:AppsFolder exe detected as pinned via existing .lnk");
+                    var crMenu = MenuLabels(win.BuildTileMenu(shellAppTile));
+                    Check(crMenu.Contains("从「开始」屏幕取消固定") && !crMenu.Contains("固定到「开始」屏幕"),
+                        "Cross-rep shell:AppsFolder menu shows Unpin instead of Pin");
+                    int crCountBefore = win.pins.Count;
+                    win.Add(shellAppTile, Lumen.StandaloneGroupKey, null);
+                    win.Add(shellAppTile, "创作", null);
+                    win.Add(shellAppTile, "工具", null);
+                    Check(win.pins.Count == crCountBefore, "Cross-rep Add from outside does NOT create duplicate pin");
+                    string crSyncDir = Directory.CreateDirectory(Path.Combine(crDir, "sync")).FullName;
+                    LumenCloudSync.SaveSyncedSnapshot(crSyncDir, new[] { "baseline" });
+                    win.ApplyCloudSyncDelta(new System.Collections.Generic.List<string> { "baseline", fakeExe }, crSyncDir);
+                    Check(win.pins.Count == crCountBefore, "Cross-rep CloudSync does NOT create duplicate standalone pin");
+                    var safeTile = new Tile("", "Aseprite Safe", safeLnkPath, fakeExe);
+                    Check(!win.IsPinned(safeTile), "Same exe with distinct Arguments (--safe-mode) stays distinct");
+                    win.UnpinTarget(shellAppTile);
+                    Check(!win.pins.Contains(lnkPin), "Cross-rep UnpinTarget via shell:AppsFolder cleanly removes .lnk pin");
+                }
                 string realLayoutFile = win.file;
                 var priorTargets = win.pins.Select(t => t.Target).ToArray();
                 try {

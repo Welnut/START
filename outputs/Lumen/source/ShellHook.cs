@@ -1141,12 +1141,15 @@ public class LumenShellIntegration : IDisposable
             var button = FindWindowEx(tray, IntPtr.Zero, "Start", null);
             RECT expected, actual, physical;
             if (button == IntPtr.Zero || !GetWindowRect(button, out expected)) return false;
+            IntPtr hitRoot;
             using (PhysicalPixels.Enter())
             {
-                if (!GetWindowRect(button, out physical)) return false;
+                if (!GetWindowRect(button, out physical) || physical.R <= physical.L || physical.B <= physical.T) return false;
+                var probe = new POINT { X = (physical.L + physical.R) / 2, Y = (physical.T + physical.B) / 2 };
+                hitRoot = GetAncestor(WindowFromPoint(probe), GA_ROOT);
             }
             var center = new POINT { X = (physical.L + physical.R) / 2, Y = (physical.T + physical.B) / 2 };
-            if (!TryHitStartButton(center, out actual) || !actual.Equals(expected)) return false;
+            if (hitRoot == tray && (!TryHitStartButton(center, out actual) || !actual.Equals(expected))) return false;
             secondary = FindWindowEx(IntPtr.Zero, secondary, "Shell_SecondaryTrayWnd", null);
             tray = secondary;
         }

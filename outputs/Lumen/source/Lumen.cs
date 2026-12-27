@@ -542,20 +542,108 @@ class Lumen : Window {
   }
   return false;
  }
+ [StructLayout(LayoutKind.Sequential,Pack=4)]
+ struct PROPERTYKEY{public Guid fmtid;public uint pid;}
+
+ [ComImport,Guid("7e9fb0d3-919f-4307-ab2e-9b1860310c93"),InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+ interface IShellItem2{
+  void BindToHandler();void GetParent();void GetDisplayName();void GetAttributes();void Compare();
+  void GetPropertyStore();void GetPropertyStoreWithCreateObject();void GetPropertyStoreForKeys();void GetPropertyDescriptionList();
+  void Update();void GetProperty();void GetCLSID();void GetFileTime();void GetInt32();
+  [PreserveSig]int GetString(ref PROPERTYKEY key,[MarshalAs(UnmanagedType.LPWStr)]out string value);
+ }
+
+ [DllImport("shell32.dll",CharSet=CharSet.Unicode)]
+ static extern int SHCreateItemFromParsingName(string pszPath,IntPtr pbc,ref Guid riid,out IShellItem2 ppv);
+
+ static readonly Guid IID_IShellItem2=new Guid("7e9fb0d3-919f-4307-ab2e-9b1860310c93");
+ static PROPERTYKEY PKEY_Link_TargetParsingPath=new PROPERTYKEY{fmtid=new Guid("B9B4B3FC-2B51-4A42-B5D8-324146AFCF25"),pid=2};
+ static PROPERTYKEY PKEY_Link_Arguments=new PROPERTYKEY{fmtid=new Guid("436F2667-14E2-4FEB-B30A-146C53B5B674"),pid=100};
+ static readonly System.Collections.Concurrent.ConcurrentDictionary<string,string> launchSigCache=
+  new System.Collections.Concurrent.ConcurrentDictionary<string,string>(StringComparer.OrdinalIgnoreCase);
+
+ static string ResolveShellTargetSignature(string target){
+  if(string.IsNullOrWhiteSpace(target))return "";
+  string cached;
+  if(launchSigCache.TryGetValue(target,out cached))return cached;
+  string sig="";
+  try{
+   bool isLnk=target.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase);
+   if(IsFullPath(target)&&!isLnk){
+    sig=NormKey(target);
+   }else if(target.StartsWith("shell:",StringComparison.OrdinalIgnoreCase)){
+    string norm=NormKey(target);
+    if(IsFullPath(norm)&&!norm.EndsWith(".lnk",StringComparison.OrdinalIgnoreCase)){
+     sig=norm;
+    }else{
+     Guid iid=IID_IShellItem2;
+     IShellItem2 item;
+     if(SHCreateItemFromParsingName(target,IntPtr.Zero,ref iid,out item)==0&&item!=null){
+      try{
+       string tpp=null,args=null;
+       item.GetString(ref PKEY_Link_TargetParsingPath,out tpp);
+       item.GetString(ref PKEY_Link_Arguments,out args);
+       if(!string.IsNullOrWhiteSpace(tpp)){
+        string np=NormKey(tpp);
+        if(IsFullPath(np)){
+         string argPart=(args??"").Trim();
+         sig=argPart.Length>0?(np+" || "+argPart):np;
+        }
+       }
+      }finally{Marshal.ReleaseComObject(item);}
+     }
+    }
+   }else if(IsFullPath(target)&&isLnk&&File.Exists(target)){
+    Guid iid=IID_IShellItem2;
+    IShellItem2 item;
+    if(SHCreateItemFromParsingName(target,IntPtr.Zero,ref iid,out item)==0&&item!=null){
+     try{
+      string tpp=null,args=null;
+      item.GetString(ref PKEY_Link_TargetParsingPath,out tpp);
+      item.GetString(ref PKEY_Link_Arguments,out args);
+      if(!string.IsNullOrWhiteSpace(tpp)){
+       string np=NormKey(tpp);
+       if(IsFullPath(np)){
+        string argPart=(args??"").Trim();
+        sig=argPart.Length>0?(np+" || "+argPart):np;
+       }
+      }
+     }finally{Marshal.ReleaseComObject(item);}
+    }
+   }
+  }catch{}
+  launchSigCache[target]=sig;
+  return sig;
+ }
+
  static bool SameTarget(Tile a,Tile b){
-  return !string.IsNullOrEmpty(a.Target)&&!string.IsNullOrEmpty(b.Target)&&NormKey(a.Target)==NormKey(b.Target);
+  if(a==null||b==null||string.IsNullOrEmpty(a.Target)||string.IsNullOrEmpty(b.Target))return false;
+  string na=NormKey(a.Target),nb=NormKey(b.Target);
+  if(!string.IsNullOrEmpty(na)&&na==nb)return true;
+  string sa=ResolveShellTargetSignature(a.Target);
+  string sb=ResolveShellTargetSignature(b.Target);
+  if(!string.IsNullOrEmpty(sa)&&!string.IsNullOrEmpty(sb))return sa==sb;
+  return false;
  }
 
- Tile FindPinned(Tile tile){
-  var candidates=pins.Where(x=>!IsPic(x.Group)&&!IsRecent(x.Group));
+ Tile FindPinned(Tile tile,bool requireUnique=false){
+  if(tile==null)return null;
+  var candidates=pins.Where(x=>!IsPic(x.Group)&&!IsRecent(x.Group)).ToList();
   if(candidates.Contains(tile))return tile;
-  return candidates.FirstOrDefault(x=>SameTarget(x,tile));
+  string nt=NormKey(tile.Target);
+  if(!string.IsNullOrEmpty(nt)){
+   var exact=candidates.FirstOrDefault(x=>NormKey(x.Target)==nt);
+   if(exact!=null)return exact;
+  }
+  var sigHits=candidates.Where(x=>SameTarget(x,tile)).ToList();
+  if(requireUnique&&sigHits.Count!=1)return null;
+  return sigHits.FirstOrDefault();
  }
 
- internal bool IsPinned(Tile t){return FindPinned(t)!=null;}
+ internal bool IsPinned(Tile t){return FindPinned(t,false)!=null;}
 
  internal void UnpinTarget(Tile t){
-  Tile pin=FindPinned(t);
+  Tile pin=FindPinned(t,true);
   if(pin!=null&&pins.Remove(pin)&&Save())Notify("已从「开始」屏幕取消固定");
  }
  string ResolveShortcutTarget(string lnkPath){
@@ -2135,6 +2223,7 @@ class Lumen : Window {
 
  internal void ReloadApps(){
   LumenAppScanner.ScanToFiles(root,true);
+  launchSigCache.Clear();
   cache.Clear();
   waiting.Clear();
   queue.Clear();
