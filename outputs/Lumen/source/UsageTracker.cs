@@ -132,6 +132,8 @@ public sealed class LumenUsageTracker : IDisposable
     private readonly WinEventDelegate _winEventDelegate;
     private readonly DispatcherTimer _debounceTimer;
     private readonly uint _ownPid;
+    private const uint EVENT_OBJECT_UNCLOAKED = 0x8018;
+    private IntPtr _uncloakHook;
     private IntPtr _hook;
     private IntPtr _pendingHwnd;
     private bool _disposed;
@@ -151,6 +153,8 @@ public sealed class LumenUsageTracker : IDisposable
         };
         _debounceTimer.Tick += OnDebounceTick;
 
+        _uncloakHook = SetWinEventHook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED,
+            IntPtr.Zero, _winEventDelegate, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         _hook = SetWinEventHook(
             EVENT_SYSTEM_FOREGROUND,
             EVENT_SYSTEM_FOREGROUND,
@@ -161,6 +165,8 @@ public sealed class LumenUsageTracker : IDisposable
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
     }
 
+    internal event Action<IntPtr> WindowPresented;
+
     private void OnWinEvent(
         IntPtr hWinEventHook,
         uint eventType,
@@ -170,11 +176,22 @@ public sealed class LumenUsageTracker : IDisposable
         uint dwEventThread,
         uint dwmsEventTime)
     {
-        if (_disposed || eventType != EVENT_SYSTEM_FOREGROUND || hwnd == IntPtr.Zero) return;
+        if (_disposed || hwnd == IntPtr.Zero) return;
+        if (eventType == EVENT_OBJECT_UNCLOAKED)
+        {
+            _dispatcher.BeginInvoke(new Action(delegate {
+                var presented = WindowPresented;
+                if (!_disposed && presented != null) presented(hwnd);
+            }));
+            return;
+        }
+        if (eventType != EVENT_SYSTEM_FOREGROUND) return;
         _pendingHwnd = hwnd;
         _dispatcher.BeginInvoke(new Action(delegate
         {
             if (_disposed) return;
+            var changed = WindowPresented;
+            if (changed != null) changed(hwnd);
             _debounceTimer.Stop();
             _debounceTimer.Start();
         }), DispatcherPriority.Background);
@@ -332,6 +349,11 @@ public sealed class LumenUsageTracker : IDisposable
         if (_disposed) return;
         _disposed = true;
         if (_debounceTimer != null) _debounceTimer.Stop();
+        if (_uncloakHook != IntPtr.Zero)
+        {
+            UnhookWinEvent(_uncloakHook);
+            _uncloakHook = IntPtr.Zero;
+        }
         if (_hook != IntPtr.Zero)
         {
             UnhookWinEvent(_hook);

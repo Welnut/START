@@ -525,6 +525,7 @@ public class LumenShellIntegration : IDisposable
     private readonly uint _wmTaskbarCreated;
 
     private volatile RECT[] _taskbarOccupied = new RECT[0];
+    private volatile RECT[] _startBounds = new RECT[0];
     private volatile RECT[] _taskbarBounds = new RECT[0];
     private const int CacheCheckPeriod = 2500;
     private System.Threading.Timer _taskbarCacheTimer;
@@ -727,7 +728,7 @@ public class LumenShellIntegration : IDisposable
         else if (_wmTaskbarCreated != 0 && (uint)msg == _wmTaskbarCreated)
         {
             _taskbarOccupied = new RECT[0];
-            if (!_disposed && _settings.HookTaskbarContextMenu && _taskbarCacheTimer != null)
+            if (!_disposed && (_settings.HookTaskbarContextMenu || _settings.InterceptStartButton) && _taskbarCacheTimer != null)
                 _taskbarCacheTimer.Change(450, CacheCheckPeriod);
         }
         return IntPtr.Zero;
@@ -739,7 +740,7 @@ public class LumenShellIntegration : IDisposable
         if (hwnd != IntPtr.Zero) _hwnd = hwnd;
 
         ConfigureInput();
-        if (_settings.HookTaskbarContextMenu)
+        if (_settings.HookTaskbarContextMenu || _settings.InterceptStartButton)
         {
             if (_taskbarCacheTimer == null)
             {
@@ -806,13 +807,13 @@ public class LumenShellIntegration : IDisposable
     private InputWorker _retiring;
     private readonly object _workerGate = new object();
     private System.Threading.Timer _watchdog;
-    private string _inputLog;
+    private readonly string _inputLog = Path.Combine(Lumen.ResolveDataRoot(Environment.GetCommandLineArgs()), "input.log");
 
     private void ConfigureInput()
     {
         _requested = new InputOptions(_settings);
         if (_worker != null) { RequestInputUpdate("settings"); return; }
-        _inputLog = Path.Combine(Lumen.ResolveDataRoot(Environment.GetCommandLineArgs()), "input.log");
+
         StartWorker();
         _watchdog = new System.Threading.Timer(CheckWorker, null, 30000, 30000);
         try
@@ -836,15 +837,36 @@ public class LumenShellIntegration : IDisposable
             e.Reason == SessionSwitchReason.RemoteConnect) RequestInputUpdate("unlock/connect");
     }
 
+    private readonly object _inputLogGate = new object();
+    private long _nextMenuLog;
+    private long _nextPrimaryMissLog, _nextSecondaryMissLog;
+
+    private void LogThrottled(ref long deadline, string message)
+    {
+        long now = Stopwatch.GetTimestamp();
+        long previous = Interlocked.Read(ref deadline);
+        if (now < previous) return;
+        if (Interlocked.CompareExchange(ref deadline, now + Stopwatch.Frequency * 5L, previous) == previous)
+            InputLog(message);
+    }
+
+    internal void LogMenuIssue(string message)
+    {
+        LogThrottled(ref _nextMenuLog, "menu " + message);
+    }
+
     private void InputLog(string message)
     {
         ThreadPool.QueueUserWorkItem(delegate
         {
             try
             {
-                var file = new FileInfo(_inputLog);
-                if (file.Exists && file.Length > 65536) File.Delete(_inputLog);
-                File.AppendAllText(_inputLog, DateTime.Now.ToString("s") + " " + message + Environment.NewLine);
+                lock (_inputLogGate)
+                {
+                    var file = new FileInfo(_inputLog);
+                    if (file.Exists && file.Length > 65536) File.Delete(_inputLog);
+                    File.AppendAllText(_inputLog, DateTime.Now.ToString("s") + " " + message + Environment.NewLine);
+                }
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
@@ -1044,13 +1066,13 @@ public class LumenShellIntegration : IDisposable
 
         private bool _recoverPending;
         private long _nextRecovery;
-        private void RecoverCallback(Exception error)
+        private void RecoverCallback(string source, Exception error)
         {
             long now = Stopwatch.GetTimestamp();
             if (_recoverPending || !Active || now < _nextRecovery) return;
             _nextRecovery = now + Stopwatch.Frequency * 30L;
             _recoverPending = true;
-            _owner.InputLog("callback failed " + error.GetType().Name);
+            _owner.InputLog(source + " callback failed " + error.GetType().Name);
             _inputPump.BeginInvoke(new Action(delegate
             {
                 _recoverPending = false;
@@ -1061,13 +1083,13 @@ public class LumenShellIntegration : IDisposable
         private IntPtr SafeKeyboardHook(int code, IntPtr message, IntPtr data)
         {
             try { return KeyboardHookCallback(code, message, data); }
-            catch (Exception ex) { RecoverCallback(ex); return CallNextHookEx(IntPtr.Zero, code, message, data); }
+            catch (Exception ex) { RecoverCallback("keyboard", ex); return CallNextHookEx(IntPtr.Zero, code, message, data); }
         }
 
         private IntPtr SafeMouseHook(int code, IntPtr message, IntPtr data)
         {
             try { return MouseHookCallback(code, message, data); }
-            catch (Exception ex) { RecoverCallback(ex); return CallNextHookEx(IntPtr.Zero, code, message, data); }
+            catch (Exception ex) { RecoverCallback("mouse", ex); return CallNextHookEx(IntPtr.Zero, code, message, data); }
         }
 
         private IntPtr KeyboardHookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -1192,7 +1214,7 @@ public class LumenShellIntegration : IDisposable
                     if (_input.Start && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0)
                     {
                         RECT btnRect;
-                        if (TryHitStartButton(info.pt, out btnRect))
+                        if (TryHitStartButton(info.pt, out btnRect, _owner))
                         {
                             _swallowStartUp = true;
                             Rect captured = new Rect(btnRect.L, btnRect.T, btnRect.R - btnRect.L, btnRect.B - btnRect.T);
@@ -1259,9 +1281,36 @@ public class LumenShellIntegration : IDisposable
         public void Dispose(){if(old!=IntPtr.Zero)SetThreadDpiAwarenessContext(old);}
     }
 
+    private long _startBoundsTime;
+
+    // This snapshot is for diagnostics only and never requires UI Automation.
+    private void RefreshStartBounds()
+    {
+        var starts = new List<RECT>();
+        using (PhysicalPixels.Enter())
+        {
+            IntPtr tray = FindWindow("Shell_TrayWnd", null);
+            IntPtr secondary = IntPtr.Zero;
+            while (tray != IntPtr.Zero)
+            {
+                RECT rect;
+                var button = FindWindowEx(tray, IntPtr.Zero, "Start", null);
+                if (button == IntPtr.Zero || !GetWindowRect(button, out rect)) rect = new RECT();
+                starts.Add(rect);
+                secondary = FindWindowEx(IntPtr.Zero, secondary, "Shell_SecondaryTrayWnd", null);
+                tray = secondary;
+            }
+        }
+        _startBounds = starts.ToArray();
+        Interlocked.Exchange(ref _startBoundsTime, Stopwatch.GetTimestamp());
+    }
+
     private void CheckTaskbarCache(object state)
     {
-        if (_disposed) return;
+        var options = _requested;
+        if (_disposed || options == null) return;
+        if (options.Start) RefreshStartBounds();
+        if (!options.Context) return;
         long age = Stopwatch.GetTimestamp() - Interlocked.Read(ref _cacheTimestamp);
         if (_taskbarOccupied.Length != 0 && age < 6L * Stopwatch.Frequency)
         {
@@ -1440,25 +1489,57 @@ public class LumenShellIntegration : IDisposable
         return total==0?"未找到任务栏":"已识别 "+ready+"/"+total;
     }
 
-    private static bool TryHitStartButton(POINT pt, out RECT btnRect)
+    // Cached geometry is diagnostic only. Never intercept an obscured taskbar.
+    private void LogStartMiss(POINT pt, string reason, string trayClass, RECT current)
+    {
+        RECT[] cached = _startBounds;
+        int count = Stopwatch.GetTimestamp() - Interlocked.Read(ref _startBoundsTime) < 6L * Stopwatch.Frequency
+            ? cached.Length : 0;
+        for (int i = -1; i < count; i++)
+        {
+            RECT r = i < 0 ? current : cached[i];
+            if (r.R <= r.L || r.B <= r.T) continue;
+            int margin = Math.Max(2, (r.B - r.T) / 12);
+            if (pt.X < r.L - margin || pt.X >= r.R + margin ||
+                pt.Y < r.T - margin || pt.Y >= r.B + margin) continue;
+            bool primary = i < 0 ? trayClass == "Shell_TrayWnd" : i == 0;
+            string detail = reason + (i < 0 ? " live" : " cached");
+            if (primary) LogThrottled(ref _nextPrimaryMissLog, "start miss primary " + detail);
+            else LogThrottled(ref _nextSecondaryMissLog, "start miss secondary " + detail);
+            return;
+        }
+    }
+
+    private static bool TryHitStartButton(POINT pt, out RECT btnRect, LumenShellIntegration diagnostics = null)
     {
         btnRect = new RECT();
         IntPtr button;
+        string name;
+        RECT physical = new RECT();
         using (PhysicalPixels.Enter())
         {
             var root = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-            if (root == IntPtr.Zero) return false;
             var cls = new StringBuilder(64);
-            GetClassName(root, cls, cls.Capacity);
-            string name = cls.ToString();
-            if (name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd") return false;
-            button = FindWindowEx(root, IntPtr.Zero, "Start", null);
-            RECT physical;
-            if (button == IntPtr.Zero || !GetWindowRect(button, out physical) || !PointInRect(pt, physical))
+            if (root != IntPtr.Zero) GetClassName(root, cls, cls.Capacity);
+            name = cls.ToString();
+            if (name != "Shell_TrayWnd" && name != "Shell_SecondaryTrayWnd")
+            {
+                if (diagnostics != null) diagnostics.LogStartMiss(pt, root == IntPtr.Zero ? "no-root" : "covered", name, physical);
                 return false;
+            }
+            button = FindWindowEx(root, IntPtr.Zero, "Start", null);
+            if (button == IntPtr.Zero || !GetWindowRect(button, out physical) || !PointInRect(pt, physical))
+            {
+                string reason = button == IntPtr.Zero ? "missing-button" :
+                    physical.R <= physical.L || physical.B <= physical.T ? "invalid-rect" : "outside-rect";
+                if (diagnostics != null) diagnostics.LogStartMiss(pt, reason, name, physical);
+                return false;
+            }
         }
         // PositionWindow expects the same coordinate space as Screen.WorkingArea.
-        return GetWindowRect(button, out btnRect);
+        if (GetWindowRect(button, out btnRect)) return true;
+        if (diagnostics != null) diagnostics.LogStartMiss(pt, "placement-rect-failed", name, physical);
+        return false;
     }
 
     internal static bool CheckStartButtonHits(out int covered)
@@ -1535,6 +1616,78 @@ public class LumenShellIntegration : IDisposable
         uint sent = SendInput(3, inputs, size);
         if (sent == 1) SendInput(1, new[] { inputs[1] }, size);
         return sent == 3;
+    }
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+    // The Start host keeps its CoreWindow visible but cloaked between activations.
+    internal static bool IsNativeStartWindow(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero || !IsWindowVisible(hwnd)) return false;
+        var cls = new StringBuilder(64);
+        GetClassName(hwnd, cls, cls.Capacity);
+        if (cls.ToString() != "Windows.UI.Core.CoreWindow") return false;
+        int cloaked;
+        const int DWMWA_CLOAKED = 14;
+        if (DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, out cloaked, sizeof(int)) != 0 || cloaked != 0)
+            return false;
+        uint pid;
+        if (GetWindowThreadProcessId(hwnd, out pid) == 0) return false;
+        try
+        {
+            using (var process = Process.GetProcessById((int)pid))
+                return string.Equals(process.ProcessName, "StartMenuExperienceHost", StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException) { return false; }
+        catch (InvalidOperationException) { return false; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
+    }
+
+    internal static IntPtr VisibleNativeStart()
+    {
+        IntPtr hwnd = IntPtr.Zero;
+        while ((hwnd = FindWindowEx(IntPtr.Zero, hwnd, "Windows.UI.Core.CoreWindow", null)) != IntPtr.Zero)
+            if (IsNativeStartWindow(hwnd)) return hwnd;
+        return IntPtr.Zero;
+    }
+
+    private int _dismissPending;
+
+    internal void DismissNativeStart(IntPtr native)
+    {
+        if (Interlocked.Exchange(ref _dismissPending, 1) != 0) return;
+        var request = Stopwatch.StartNew();
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                // SearchHost can own the foreground while Start is open.
+                // Target the checked button only, never send a global shortcut.
+                var condition = new PropertyCondition(AutomationElement.AutomationIdProperty, "StartButton");
+                IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                IntPtr secondary = IntPtr.Zero;
+                while (!_disposed && request.ElapsedMilliseconds < 500 && tray != IntPtr.Zero && IsNativeStartWindow(native))
+                {
+                    var element = AutomationElement.FromHandle(tray).FindFirst(TreeScope.Descendants, condition);
+                    object pattern;
+                    if (element != null && element.TryGetCurrentPattern(TogglePattern.Pattern, out pattern))
+                    {
+                        var toggle = (TogglePattern)pattern;
+                        if (toggle.Current.ToggleState == ToggleState.On && !_disposed && IsNativeStartWindow(native) && request.ElapsedMilliseconds < 500)
+                        {
+                            toggle.Toggle();
+                            return;
+                        }
+                    }
+                    secondary = FindWindowEx(IntPtr.Zero, secondary, "Shell_SecondaryTrayWnd", null);
+                    tray = secondary;
+                }
+                if (IsNativeStartWindow(native)) InputLog(request.ElapsedMilliseconds >= 500 ? "menu dismiss expired" : "menu native checked button unavailable");
+            }
+            catch (Exception ex) { InputLog("menu dismiss failed " + ex.GetType().Name); }
+            finally { Interlocked.Exchange(ref _dismissPending, 0); }
+        });
     }
 
     public void OpenNativeStartMenu()

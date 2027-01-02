@@ -22,8 +22,8 @@ using Brush=System.Windows.Media.Brush;
 [assembly: System.Reflection.AssemblyTitle("START")]
 [assembly: System.Reflection.AssemblyProduct("START")]
 [assembly: System.Reflection.AssemblyDescription("START")]
-[assembly: System.Reflection.AssemblyVersion("1.0.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.4.0")]
+[assembly: System.Reflection.AssemblyVersion("1.0.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.0.5.0")]
 
 public class Tile {
  public string Group,Name,Target,Icon,ImportedId;
@@ -2692,7 +2692,24 @@ class Lumen : Window {
   }
  }
 
+ internal void YieldToNativeStart(){
+  if(exiting||!IsVisible||!settings.ResidentInTray)return;
+  if(shell!=null)shell.LogMenuIssue("native visible, hiding START");
+  HideStartWindow(true);
+ }
+
  internal void ShowStartWindow(Rect? startBtnRect){
+  // SourceInitialized attaches input even if Windows Start blocks the first show.
+  if(windowHandle==IntPtr.Zero)new WindowInteropHelper(this).EnsureHandle();
+  if(shell!=null&&settings.ResidentInTray){
+   var native=LumenShellIntegration.VisibleNativeStart();
+   if(native!=IntPtr.Zero){
+    shell.LogMenuIssue("native already visible, suppressed START "+(startBtnRect.HasValue?"button":"shortcut"));
+    shell.DismissNativeStart(native);
+    YieldToNativeStart();
+    return;
+   }
+  }
   bool reversing=(IsVisible&&animActive);
   double startY=reversing?currentYDip:(targetTop+38);
   double startOp=reversing?stage.Opacity:0.35;
@@ -2702,7 +2719,6 @@ class Lumen : Window {
   isHiding=false;
 
   if(!reversing){
-   if(windowHandle==IntPtr.Zero)new WindowInteropHelper(this).EnsureHandle();
    PositionWindow(startBtnRect);
    startY=targetTop+38;
    Topmost=!SuppressShellHooks&&settings.ResidentInTray;
@@ -3027,6 +3043,9 @@ class Lumen : Window {
    usageTracker=new LumenUsageTracker(Dispatcher,delegate(ForegroundAppInfo info){
     TrackForeground(info.ExePath,info.Aumid,info.WindowTitle,true);
    });
+   usageTracker.WindowPresented+=delegate(IntPtr hwnd){
+    if(IsVisible&&!exiting&&LumenShellIntegration.IsNativeStartWindow(hwnd))YieldToNativeStart();
+   };
    StartMenuWatchers();
    if(settings.SyncWindowsStartPins)SyncWindowsPins(true);
    cloudSyncTimer=new DispatcherTimer{Interval=TimeSpan.FromSeconds(2)};

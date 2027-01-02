@@ -67,6 +67,17 @@ class VerifyIntegration
         using (var release = new System.Threading.ManualResetEvent(false))
         {
             var type = shell.GetType();
+            var logPath = (string)type.GetField("_inputLog",flags).GetValue(shell);
+            shell.LogMenuIssue("isolated mutual exclusion");
+            shell.LogMenuIssue("duplicate suppressed");
+            Check(System.Threading.SpinWait.SpinUntil(delegate {
+                try { return File.ReadAllText(logPath).Contains("menu isolated mutual exclusion"); }
+                catch(IOException) { return false; }
+            },3000),"Menu diagnostic written asynchronously");
+            Check(!File.ReadAllText(logPath).Contains("duplicate suppressed"),"Duplicate menu diagnostics are throttled");
+            type.GetMethod("RefreshStartBounds", flags).Invoke(shell, null);
+            var cached = (Array)type.GetField("_startBounds",flags).GetValue(shell);
+            Check(cached.Length>0,"Start diagnostics independent of taskbar context menu");
             type.GetMethod("ConfigureInput", flags).Invoke(shell, null);
             var workerField = type.GetField("_worker", flags);
             var worker = workerField.GetValue(shell);
@@ -740,6 +751,22 @@ class VerifyIntegration
             Console.WriteLine("NO_SECOND_LIVE_HOOKS");
             // 8. VSync staggered open/close animation & mid-flight reversal execute cleanly
             win.ShowStartWindow(null);
+            Check(!LumenShellIntegration.IsNativeStartWindow(new WindowInteropHelper(win).Handle),
+                  "START cannot be mistaken for Windows Start");
+            var wasResident=win.settings.ResidentInTray;
+            win.settings.ResidentInTray=false;
+            win.YieldToNativeStart();
+            Check(win.IsVisible && !win.exiting,"Native menu does not terminate standalone START");
+            var wasHeld=win.settings.KeepMenuOpen;
+            win.settings.ResidentInTray=true;
+            win.settings.KeepMenuOpen=true;
+            win.YieldToNativeStart();
+            Check(!win.IsVisible,"Native foreground immediately hides even a pinned START during animation");
+            win.YieldToNativeStart();
+            win.settings.KeepMenuOpen=wasHeld;
+            win.settings.ResidentInTray=wasResident;
+            win.ShowStartWindow(null);
+            Check(win.IsVisible,"START can reopen after yielding");
             var secondary=System.Windows.Forms.Screen.AllScreens.FirstOrDefault(screen=>!screen.Primary);
             if(secondary!=null)
                 Check(System.Windows.Forms.Screen.FromHandle(new WindowInteropHelper(win).Handle).DeviceName==secondary.DeviceName &&
